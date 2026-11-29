@@ -21,9 +21,10 @@ import {
   preflightWindowsCapabilities,
   resetWindowsBridgeForTesting,
 } from './windows-bridge.mjs';
-import { canonicalPath } from './platform-fs.mjs';
+import { canonicalPath, verifyPrivateFileSecurity } from './platform-fs.mjs';
 import { snapshotRuntime } from './recovery.mjs';
 import { runAutomaticHostValidation } from './automatic-host-validation.mjs';
+import { captureHostValidation } from './host-validation.mjs';
 
 const isWin = process.platform === 'win32';
 const ownDir = path.dirname(fileURLToPath(import.meta.url));
@@ -134,6 +135,7 @@ test('Windows Job Object aborts suspended worker before resume without running a
   await managed.exited;
   assert.equal(fs.existsSync(marker), false, 'aborted worker must never execute');
   assert.equal(isProcessAlive(info.pid), false);
+  assert.equal(await managed.waitTreeAbsent(500), true, 'clean pre-resume abort verifies zero active processes in job');
 });
 
 test('Windows Job Object cleans up worker and grandchildren if Node.js supervisor crashes (SIGKILL)', { skip: !isWin }, async t => {
@@ -200,11 +202,16 @@ test('Windows Job Object KILL_ON_JOB_CLOSE terminates worker tree if Job Object 
 
   // Hard-kill the PowerShell Job Object host itself; OS kernel closes sole hJob handle.
   managed.hostProcess.kill('SIGKILL');
-  await managed.exited;
+  const crashOutcome = await managed.exited;
+  assert.equal(crashOutcome.treeVerifiedAbsent, false);
   const deadline = Date.now() + 5000;
   while ((isProcessAlive(info.pid) || isProcessAlive(gcPid)) && Date.now() < deadline) await sleep(50);
   assert.equal(isProcessAlive(info.pid), false, 'worker survived Job Object host crash');
   assert.equal(isProcessAlive(gcPid), false, 'grandchild survived Job Object host crash');
+  // Even after leader PID is absent, waitTreeAbsent and isTreeAlive must fail closed
+  // because the crashed host never reported verified ActiveProcesses === 0.
+  assert.equal(managed.isTreeAlive(), true, 'isTreeAlive must fail closed without job-wide proof');
+  assert.equal(await managed.waitTreeAbsent(200), false, 'waitTreeAbsent must fail closed without job-wide proof');
 });
 
 test('Windows Job Object works when nested inside an existing parent Job Object', { skip: !isWin }, async t => {
@@ -389,4 +396,74 @@ test('Windows foreground automatic host validation runs npm-checks inside Win32 
   assert.equal(result.evidence.automatic.cleanup_verified, true);
   assert.equal(fs.existsSync(result.evidence.isolation.data_directory), false, 'owned data directory must be cleaned up');
   assert.ok(events.some(e => e.process && /^[a-f0-9]{64}$/.test(e.process.process_identity || '')), 'must persist Win32 process birth identity in host journal');
+});
+
+test('explicit Windows host-check contains npm children and cleans surviving grandchildren on exit and timeout', { skip: !isWin }, async t => {
+  const dir = tempDir(t, 'plan-win-explicit-host-');
+  const root = path.join(dir, 'repo');
+  const strayPidFile = path.join(dir, 'stray-gc.pid');
+  const strayTimeoutPidFile = path.join(dir, 'stray-timeout-gc.pid');
+  const gcScript = path.join(dir, 'stray-gc.mjs');
+  fs.mkdirSync(root, { recursive: true });
+  fs.writeFileSync(gcScript, `
+    import fs from 'node:fs';
+    fs.writeFileSync(process.argv[2], String(process.pid));
+    setInterval(() => {}, 1000);
+  `);
+
+  // Case 1: npm test exits 0 after spawning a lingering grandchild; Job Object must
+  // terminate the grandchild before npm run check runs or evidence is issued.
+  const spawnTestScript = path.join(dir, 'spawn-and-exit.mjs');
+  fs.writeFileSync(spawnTestScript, `
+    import fs from 'node:fs';
+    import { spawn } from 'node:child_process';
+    spawn(process.execPath, [${JSON.stringify(gcScript)}, ${JSON.stringify(strayPidFile)}], { stdio: 'ignore' });
+    const deadline = Date.now() + 5000;
+    while (!fs.existsSync(${JSON.stringify(strayPidFile)}) && Date.now() < deadline) {}
+    process.exit(0);
+  `);
+  fs.writeFileSync(path.join(root, 'package.json'), JSON.stringify({
+    name: 'win-explicit-host-fixture',
+    scripts: {
+      test: `node "${spawnTestScript}"`,
+      check: 'node -e "console.log(789)"',
+    },
+  }, null, 2));
+  fs.writeFileSync(path.join(root, '.gitignore'), '/.codex-plan-runner/\n');
+  const gitEnv = { ...process.env, GIT_CONFIG_NOSYSTEM: '1', GIT_CONFIG_GLOBAL: 'NUL' };
+  execFileSync('git', ['-C', root, 'init', '--quiet', '-b', 'main'], { env: gitEnv });
+  execFileSync('git', ['-C', root, 'add', '.'], { env: gitEnv });
+  execFileSync('git', ['-C', root, '-c', 'user.name=Test', '-c', 'user.email=test@example.invalid', '-c', 'core.hooksPath=NUL', '-c', 'commit.gpgSign=false', 'commit', '--quiet', '-m', 'init'], { env: gitEnv });
+
+  const outputDir = path.join(root, '.codex-plan-runner', 'explicit-host', 'host-checks');
+  const planHash = 'b'.repeat(64);
+  const passResult = captureHostValidation({ root, packageId: '01', planHash, outputDir, recipeId: 'npm-checks' });
+  assert.equal(passResult.evidence.passed, true);
+  assert.equal(fs.existsSync(strayPidFile), true);
+  const strayPid = Number(fs.readFileSync(strayPidFile, 'utf8').trim());
+  assert.equal(isProcessAlive(strayPid), false, 'lingering grandchild from explicit host-check must be terminated inside Job Object');
+  assert.equal(verifyPrivateFileSecurity(path.join(root, passResult.evidence.checks[0].log_file)).ok, true, 'host-check log must have owner-only NTFS ACL');
+
+  // Case 2: timed-out npm test with grandchild must terminate entire job tree and report ETIMEDOUT.
+  const hangScript = path.join(dir, 'spawn-and-hang.mjs');
+  fs.writeFileSync(hangScript, `
+    import { spawn } from 'node:child_process';
+    spawn(process.execPath, [${JSON.stringify(gcScript)}, ${JSON.stringify(strayTimeoutPidFile)}], { stdio: 'ignore' });
+    setInterval(() => {}, 1000);
+  `);
+  fs.writeFileSync(path.join(root, 'package.json'), JSON.stringify({
+    name: 'win-explicit-host-fixture',
+    scripts: {
+      test: `node "${hangScript}"`,
+      check: 'node -e "console.log(789)"',
+    },
+  }, null, 2));
+  const timeoutResult = captureHostValidation({ root, packageId: '01', planHash, outputDir, recipeId: 'npm-checks', timeoutMs: 2500 });
+  assert.equal(timeoutResult.evidence.passed, false);
+  assert.equal(timeoutResult.evidence.checks[0].error_code, 'ETIMEDOUT');
+  assert.equal(timeoutResult.evidence.checks[0].signal, 'SIGKILL');
+  if (fs.existsSync(strayTimeoutPidFile)) {
+    const strayTimeoutPid = Number(fs.readFileSync(strayTimeoutPidFile, 'utf8').trim());
+    assert.equal(isProcessAlive(strayTimeoutPid), false, 'timed-out host-check grandchild must be terminated inside Job Object');
+  }
 });

@@ -42,13 +42,18 @@ namespace PlanAndRun
 
         private const uint PROCESS_QUERY_LIMITED_INFORMATION = 0x1000;
         private const uint CREATE_SUSPENDED = 0x00000004;
+        private const uint CREATE_NEW_PROCESS_GROUP = 0x00000200;
+        private const uint CREATE_UNICODE_ENVIRONMENT = 0x00000400;
         private const uint CREATE_NO_WINDOW = 0x08000000;
         private const uint EXTENDED_STARTUPINFO_PRESENT = 0x00080000;
+        private const int STARTF_USESTDHANDLES = 0x00000100;
+        private const int PROC_THREAD_ATTRIBUTE_HANDLE_LIST = 0x00020002;
         private const int PROC_THREAD_ATTRIBUTE_JOB_LIST = 0x0002000D;
         private const uint JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE = 0x00002000;
         private const int JobObjectBasicAccountingInformation = 1;
         private const int JobObjectBasicProcessIdList = 3;
         private const int JobObjectExtendedLimitInformation = 9;
+        private const uint WAIT_TIMEOUT = 0x00000102;
 
         private const uint MOVEFILE_REPLACE_EXISTING = 0x00000001;
 
@@ -276,6 +281,16 @@ namespace PlanAndRun
         [DllImport("kernel32.dll", SetLastError = true)]
         [return: MarshalAs(UnmanagedType.Bool)]
         private static extern bool TerminateProcess(IntPtr hProcess, uint uExitCode);
+
+        [DllImport("kernel32.dll", SetLastError = true)]
+        private static extern uint ResumeThread(IntPtr hThread);
+
+        [DllImport("kernel32.dll", SetLastError = true)]
+        private static extern uint WaitForSingleObject(IntPtr hHandle, uint dwMilliseconds);
+
+        [DllImport("kernel32.dll", SetLastError = true)]
+        [return: MarshalAs(UnmanagedType.Bool)]
+        private static extern bool GetExitCodeProcess(IntPtr hProcess, out uint lpExitCode);
 
         [DllImport("kernel32.dll", SetLastError = true)]
         [return: MarshalAs(UnmanagedType.Bool)]
@@ -907,6 +922,275 @@ namespace PlanAndRun
             };
         }
 
+        private static bool JobContainsPid(IntPtr hJob, uint targetPid)
+        {
+            int size = 64 + IntPtr.Size * 128;
+            IntPtr buffer = Marshal.AllocHGlobal(size);
+            try
+            {
+                uint returned;
+                if (!QueryInformationJobObject(hJob, JobObjectBasicProcessIdList, buffer, (uint)size, out returned))
+                    return false;
+                int count = Marshal.ReadInt32(buffer, 4);
+                for (int i = 0; i < count; i++)
+                {
+                    IntPtr entry = Marshal.ReadIntPtr(buffer, 8 + i * IntPtr.Size);
+                    if ((ulong)entry.ToInt64() == targetPid) return true;
+                }
+                return false;
+            }
+            finally
+            {
+                Marshal.FreeHGlobal(buffer);
+            }
+        }
+
+        private static int QueryActiveProcessCount(IntPtr hJob)
+        {
+            int size = Marshal.SizeOf(typeof(JOBOBJECT_BASIC_ACCOUNTING_INFORMATION));
+            IntPtr buffer = Marshal.AllocHGlobal(size);
+            try
+            {
+                uint returned;
+                if (!QueryInformationJobObject(hJob, JobObjectBasicAccountingInformation, buffer, (uint)size, out returned))
+                    return -1;
+                var info = (JOBOBJECT_BASIC_ACCOUNTING_INFORMATION)Marshal.PtrToStructure(buffer, typeof(JOBOBJECT_BASIC_ACCOUNTING_INFORMATION));
+                return (int)info.ActiveProcesses;
+            }
+            finally
+            {
+                Marshal.FreeHGlobal(buffer);
+            }
+        }
+
+        private static IntPtr BuildUnicodeEnvironmentBlock(object envObj)
+        {
+            var list = envObj as System.Collections.ArrayList;
+            if (list == null) return IntPtr.Zero;
+            var entries = new List<KeyValuePair<string, string>>(list.Count);
+            foreach (var item in list)
+            {
+                var pair = item as System.Collections.ArrayList;
+                if (pair == null || pair.Count != 2) continue;
+                string k = pair[0] as string;
+                string v = pair[1] as string ?? "";
+                if (string.IsNullOrEmpty(k) || k.IndexOf('\0') >= 0 || v.IndexOf('\0') >= 0) continue;
+                entries.Add(new KeyValuePair<string, string>(k, v));
+            }
+            entries.Sort((a, b) => StringComparer.OrdinalIgnoreCase.Compare(a.Key, b.Key));
+            var sb = new StringBuilder();
+            foreach (var kv in entries) sb.Append(kv.Key).Append('=').Append(kv.Value).Append('\0');
+            sb.Append('\0');
+            byte[] bytes = Encoding.Unicode.GetBytes(sb.ToString());
+            IntPtr block = Marshal.AllocHGlobal(bytes.Length);
+            Marshal.Copy(bytes, 0, block, bytes.Length);
+            return block;
+        }
+
+        private static Dictionary<string, object> RunInJob(Dictionary<string, object> req)
+        {
+            string application = req.ContainsKey("application") ? (req["application"] as string) : null;
+            string commandLine = req["command_line"] as string ?? "";
+            string cwd = req["cwd"] as string;
+            string logFile = Path.GetFullPath(req["log_file"] as string);
+            int timeoutMs = req.ContainsKey("timeout_ms") ? Convert.ToInt32(req["timeout_ms"]) : 30 * 60 * 1000;
+
+            IntPtr hJob = IntPtr.Zero;
+            IntPtr hLog = INVALID_HANDLE_VALUE;
+            IntPtr hNul = INVALID_HANDLE_VALUE;
+            IntPtr sdPtr = IntPtr.Zero;
+            IntPtr saLogPtr = IntPtr.Zero;
+            IntPtr saNulPtr = IntPtr.Zero;
+            IntPtr attrList = IntPtr.Zero;
+            IntPtr jobListMem = IntPtr.Zero;
+            IntPtr handleListMem = IntPtr.Zero;
+            IntPtr envBlock = IntPtr.Zero;
+            var pi = new PROCESS_INFORMATION();
+            bool created = false;
+
+            try
+            {
+                // Create private owner-only log file at creation time with inheritable handle
+                // so worker stdout/stderr write directly into it via HANDLE_LIST.
+                byte[] sdBytes = BuildOwnerOnlyFileSdBinary();
+                sdPtr = Marshal.AllocHGlobal(sdBytes.Length);
+                Marshal.Copy(sdBytes, 0, sdPtr, sdBytes.Length);
+                saLogPtr = Marshal.AllocHGlobal(Marshal.SizeOf(typeof(SECURITY_ATTRIBUTES)));
+                Marshal.StructureToPtr(new SECURITY_ATTRIBUTES
+                {
+                    nLength = Marshal.SizeOf(typeof(SECURITY_ATTRIBUTES)),
+                    lpSecurityDescriptor = sdPtr,
+                    bInheritHandle = true
+                }, saLogPtr, false);
+
+                hLog = CreateFileW(
+                    logFile,
+                    GENERIC_WRITE | READ_CONTROL,
+                    FILE_SHARE_READ | FILE_SHARE_WRITE,
+                    saLogPtr,
+                    CREATE_NEW,
+                    FILE_ATTRIBUTE_NORMAL | FILE_FLAG_OPEN_REPARSE_POINT,
+                    IntPtr.Zero);
+                if (hLog == INVALID_HANDLE_VALUE)
+                {
+                    int err = Marshal.GetLastWin32Error();
+                    return new Dictionary<string, object> { { "ok", false }, { "code", err == 80 || err == 183 ? "EEXIST" : "WIN32_" + err }, { "message", new Win32Exception(err).Message } };
+                }
+
+                saNulPtr = Marshal.AllocHGlobal(Marshal.SizeOf(typeof(SECURITY_ATTRIBUTES)));
+                Marshal.StructureToPtr(new SECURITY_ATTRIBUTES
+                {
+                    nLength = Marshal.SizeOf(typeof(SECURITY_ATTRIBUTES)),
+                    lpSecurityDescriptor = IntPtr.Zero,
+                    bInheritHandle = true
+                }, saNulPtr, false);
+                hNul = CreateFileW("NUL", GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE, saNulPtr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, IntPtr.Zero);
+                if (hNul == INVALID_HANDLE_VALUE)
+                    throw new Win32Exception(Marshal.GetLastWin32Error(), "Failed to open NUL stdin handle.");
+
+                hJob = CreateJobObjectW(IntPtr.Zero, null);
+                if (hJob == IntPtr.Zero)
+                    throw new Win32Exception(Marshal.GetLastWin32Error(), "CreateJobObjectW failed for host validation.");
+
+                var limits = new JOBOBJECT_EXTENDED_LIMIT_INFORMATION();
+                limits.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+                int limitSize = Marshal.SizeOf(typeof(JOBOBJECT_EXTENDED_LIMIT_INFORMATION));
+                IntPtr limitMem = Marshal.AllocHGlobal(limitSize);
+                try
+                {
+                    Marshal.StructureToPtr(limits, limitMem, false);
+                    if (!SetInformationJobObject(hJob, JobObjectExtendedLimitInformation, limitMem, (uint)limitSize))
+                        throw new Win32Exception(Marshal.GetLastWin32Error(), "SetInformationJobObject(KILL_ON_JOB_CLOSE) failed.");
+                }
+                finally { Marshal.FreeHGlobal(limitMem); }
+
+                IntPtr attrSize = IntPtr.Zero;
+                InitializeProcThreadAttributeList(IntPtr.Zero, 2, 0, ref attrSize);
+                attrList = Marshal.AllocHGlobal(attrSize);
+                if (!InitializeProcThreadAttributeList(attrList, 2, 0, ref attrSize))
+                    throw new Win32Exception(Marshal.GetLastWin32Error(), "InitializeProcThreadAttributeList failed.");
+
+                jobListMem = Marshal.AllocHGlobal(IntPtr.Size);
+                Marshal.Copy(new IntPtr[] { hJob }, 0, jobListMem, 1);
+                if (!UpdateProcThreadAttribute(attrList, 0, (IntPtr)PROC_THREAD_ATTRIBUTE_JOB_LIST, jobListMem, (IntPtr)IntPtr.Size, IntPtr.Zero, IntPtr.Zero))
+                    throw new Win32Exception(Marshal.GetLastWin32Error(), "UpdateProcThreadAttribute(JOB_LIST) failed.");
+
+                IntPtr[] handles = new IntPtr[] { hNul, hLog };
+                handleListMem = Marshal.AllocHGlobal(IntPtr.Size * handles.Length);
+                Marshal.Copy(handles, 0, handleListMem, handles.Length);
+                if (!UpdateProcThreadAttribute(attrList, 0, (IntPtr)PROC_THREAD_ATTRIBUTE_HANDLE_LIST, handleListMem, (IntPtr)(IntPtr.Size * handles.Length), IntPtr.Zero, IntPtr.Zero))
+                    throw new Win32Exception(Marshal.GetLastWin32Error(), "UpdateProcThreadAttribute(HANDLE_LIST) failed.");
+
+                var siEx = new STARTUPINFOEX();
+                siEx.StartupInfo.cb = Marshal.SizeOf(typeof(STARTUPINFOEX));
+                siEx.StartupInfo.dwFlags = STARTF_USESTDHANDLES;
+                siEx.StartupInfo.hStdInput = hNul;
+                siEx.StartupInfo.hStdOutput = hLog;
+                siEx.StartupInfo.hStdError = hLog;
+                siEx.lpAttributeList = attrList;
+
+                envBlock = req.ContainsKey("env_entries") ? BuildUnicodeEnvironmentBlock(req["env_entries"]) : IntPtr.Zero;
+                var cmdBuf = new StringBuilder(commandLine);
+                uint flags = CREATE_SUSPENDED | CREATE_UNICODE_ENVIRONMENT | CREATE_NO_WINDOW | CREATE_NEW_PROCESS_GROUP | EXTENDED_STARTUPINFO_PRESENT;
+
+                if (!CreateProcessW(application, cmdBuf, IntPtr.Zero, IntPtr.Zero, true, flags, envBlock, cwd, ref siEx, out pi))
+                    throw new Win32Exception(Marshal.GetLastWin32Error(), "CreateProcessW failed for host validation.");
+                created = true;
+
+                bool inJob;
+                if (!IsProcessInJob(pi.hProcess, hJob, out inJob) || !inJob || !JobContainsPid(hJob, pi.dwProcessId))
+                {
+                    TerminateProcess(pi.hProcess, 1);
+                    TerminateJobObject(hJob, 1);
+                    return new Dictionary<string, object> { { "ok", false }, { "code", "CONTAINMENT_VERIFICATION_FAILED" }, { "message", "Host validation child failed Job Object containment verification." } };
+                }
+
+                if (ResumeThread(pi.hThread) == 0xFFFFFFFF)
+                {
+                    int err = Marshal.GetLastWin32Error();
+                    TerminateProcess(pi.hProcess, 1);
+                    TerminateJobObject(hJob, 1);
+                    throw new Win32Exception(err, "ResumeThread failed for host validation.");
+                }
+
+                uint waitRes = WaitForSingleObject(pi.hProcess, (uint)Math.Max(1, timeoutMs));
+                bool timedOut = waitRes == WAIT_TIMEOUT;
+                int? status = null;
+                string signal = null;
+                string errorCode = null;
+                if (timedOut)
+                {
+                    signal = "SIGKILL";
+                    errorCode = "ETIMEDOUT";
+                }
+                else
+                {
+                    uint code;
+                    if (GetExitCodeProcess(pi.hProcess, out code)) status = (int)code;
+                }
+
+                // Atomically terminate any surviving descendants and verify ActiveProcesses == 0.
+                TerminateJobObject(hJob, 1);
+                int active = QueryActiveProcessCount(hJob);
+                DateTime deadline = DateTime.UtcNow.AddMilliseconds(3000);
+                while (active > 0 && DateTime.UtcNow < deadline)
+                {
+                    Thread.Sleep(25);
+                    active = QueryActiveProcessCount(hJob);
+                }
+
+                if (timedOut)
+                {
+                    byte[] note = Encoding.UTF8.GetBytes("\nHost validation process error: ETIMEDOUT\n");
+                    uint written;
+                    WriteFile(hLog, note, (uint)note.Length, out written, IntPtr.Zero);
+                }
+                FlushFileBuffers(hLog);
+
+                if (active != 0)
+                {
+                    return new Dictionary<string, object>
+                    {
+                        { "ok", false },
+                        { "code", "JOB_CLEANUP_UNVERIFIED" },
+                        { "active_processes", active },
+                        { "message", "Host validation process tree survived Job Object termination (active=" + active + ")." }
+                    };
+                }
+
+                return new Dictionary<string, object>
+                {
+                    { "ok", true },
+                    { "status", status },
+                    { "signal", signal },
+                    { "timed_out", timedOut },
+                    { "error_code", errorCode },
+                    { "tree_verified_absent", true }
+                };
+            }
+            catch (Exception ex)
+            {
+                if (created && pi.hProcess != IntPtr.Zero) { try { TerminateProcess(pi.hProcess, 1); } catch { } }
+                if (hJob != IntPtr.Zero) { try { TerminateJobObject(hJob, 1); } catch { } }
+                return new Dictionary<string, object> { { "ok", false }, { "code", "JOB_RUN_FAILED" }, { "message", ex.Message } };
+            }
+            finally
+            {
+                if (pi.hThread != IntPtr.Zero) CloseHandle(pi.hThread);
+                if (pi.hProcess != IntPtr.Zero) CloseHandle(pi.hProcess);
+                if (hJob != IntPtr.Zero) CloseHandle(hJob);
+                if (hLog != INVALID_HANDLE_VALUE) CloseHandle(hLog);
+                if (hNul != INVALID_HANDLE_VALUE) CloseHandle(hNul);
+                if (attrList != IntPtr.Zero) { DeleteProcThreadAttributeList(attrList); Marshal.FreeHGlobal(attrList); }
+                if (jobListMem != IntPtr.Zero) Marshal.FreeHGlobal(jobListMem);
+                if (handleListMem != IntPtr.Zero) Marshal.FreeHGlobal(handleListMem);
+                if (envBlock != IntPtr.Zero) Marshal.FreeHGlobal(envBlock);
+                if (saLogPtr != IntPtr.Zero) Marshal.FreeHGlobal(saLogPtr);
+                if (saNulPtr != IntPtr.Zero) Marshal.FreeHGlobal(saNulPtr);
+                if (sdPtr != IntPtr.Zero) Marshal.FreeHGlobal(sdPtr);
+            }
+        }
+
         public static int Serve()
         {
             Console.Out.WriteLine(Json.Serialize(new Dictionary<string, object>
@@ -970,6 +1254,10 @@ namespace PlanAndRun
                     else if (op == "preflight_probe")
                     {
                         response = PreflightProbe(req["node_exe"] as string, req.ContainsKey("probe_root") ? (req["probe_root"] as string) : null);
+                    }
+                    else if (op == "run_in_job")
+                    {
+                        response = RunInJob(req);
                     }
                     else if (op == "shutdown")
                     {

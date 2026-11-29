@@ -249,15 +249,17 @@ namespace PlanAndRun
             }
         }
 
-        private static void EmitError(string code, string message, int win32Error)
+        private static void EmitError(string code, string message, int win32Error, bool? treeVerifiedAbsent = null)
         {
-            Emit(new Dictionary<string, object>
+            var payload = new Dictionary<string, object>
             {
                 { "event", "error" },
                 { "code", code },
                 { "message", message },
                 { "win32_error", win32Error }
-            });
+            };
+            if (treeVerifiedAbsent.HasValue) payload["tree_verified_absent"] = treeVerifiedAbsent.Value;
+            Emit(payload);
         }
 
         private static string Sha256Hex(string text)
@@ -582,7 +584,10 @@ namespace PlanAndRun
                 {
                     TerminateProcess(pi.hProcess, 1);
                     TerminateJobObject(hJob, 1);
-                    EmitError("RESUME_ACK_TIMEOUT", "Supervisor did not acknowledge persisted ownership before resume deadline.", 0);
+                    int activeAfter = QueryActiveProcessCount(hJob);
+                    DateTime waitEnd = DateTime.UtcNow.AddMilliseconds(3000);
+                    while (activeAfter > 0 && DateTime.UtcNow < waitEnd) { Thread.Sleep(25); activeAfter = QueryActiveProcessCount(hJob); }
+                    EmitError("RESUME_ACK_TIMEOUT", "Supervisor did not acknowledge persisted ownership before resume deadline.", 0, activeAfter == 0);
                     return 9;
                 }
 
@@ -591,7 +596,10 @@ namespace PlanAndRun
                 {
                     TerminateProcess(pi.hProcess, 1);
                     TerminateJobObject(hJob, 1);
-                    EmitError("RESUME_ABORTED", "Supervisor aborted launch before worker resume.", 0);
+                    int activeAfter = QueryActiveProcessCount(hJob);
+                    DateTime waitEnd = DateTime.UtcNow.AddMilliseconds(3000);
+                    while (activeAfter > 0 && DateTime.UtcNow < waitEnd) { Thread.Sleep(25); activeAfter = QueryActiveProcessCount(hJob); }
+                    EmitError("RESUME_ABORTED", "Supervisor aborted launch before worker resume.", 0, activeAfter == 0);
                     return 9;
                 }
 

@@ -293,6 +293,41 @@ export function preflightWindowsCapabilities({ probeRoot } = {}) {
   };
 }
 
+export function runWindowsCommandInJob(command, args = [], {
+  cwd = process.cwd(),
+  env = process.env,
+  logFile,
+  timeoutMs = 30 * 60 * 1000,
+} = {}) {
+  const envEntries = Object.entries(env || {})
+    .filter(([, value]) => value !== undefined)
+    .map(([k, v]) => [String(k), String(v)]);
+  const res = callWindowsUtilitySync({
+    op: 'run_in_job',
+    application: path.isAbsolute(command) ? command : null,
+    command_line: formatWin32CommandLine(command, args),
+    cwd,
+    env_entries: envEntries,
+    log_file: logFile,
+    timeout_ms: timeoutMs,
+  }, { timeoutMs: timeoutMs + 30000 });
+  if (!res.ok) {
+    throw Object.assign(
+      new Error(`Windows Job Object command execution failed (${res.code || 'UNKNOWN'}): ${res.message || 'unknown error'}`),
+      { code: res.code || 'JOB_RUN_FAILED' },
+    );
+  }
+  if (res.tree_verified_absent !== true) {
+    throw Object.assign(new Error('Windows Job Object did not verify zero active processes after command exit.'), { code: 'JOB_CLEANUP_UNVERIFIED' });
+  }
+  return {
+    status: Number.isInteger(res.status) ? res.status : null,
+    signal: res.signal || null,
+    error: res.error_code ? { code: res.error_code } : null,
+    treeVerifiedAbsent: true,
+  };
+}
+
 /**
  * Launches a process inside an isolated Win32 Job Object using
  * PROC_THREAD_ATTRIBUTE_JOB_LIST + CREATE_SUSPENDED + PROC_THREAD_ATTRIBUTE_HANDLE_LIST.
@@ -390,7 +425,8 @@ export function spawnWindowsManagedProcess(command, args = [], {
   });
   stdinStream.on('error', () => {});
 
-  const failStartup = (code, message) => {
+  const failStartup = (code, message, verifiedAbsent = false) => {
+    if (verifiedAbsent === true) treeVerifiedAbsent = true;
     const error = Object.assign(new Error(message), { code });
     if (!contained) {
       try { host.kill(); } catch { /* ignore */ }
@@ -404,7 +440,7 @@ export function spawnWindowsManagedProcess(command, args = [], {
       childFacade.exitCode = 1;
       childFacade.emit('exit', 1, null);
       childFacade.emit('close', 1, null);
-      resolveExited({ code: 1, signal: null, treeVerifiedAbsent: false, error });
+      resolveExited({ code: 1, signal: null, treeVerifiedAbsent: verifiedAbsent === true, error });
     }
   };
 
@@ -490,7 +526,7 @@ export function spawnWindowsManagedProcess(command, args = [], {
     }
     if (msg.event === 'error') {
       clearTimeout(startupTimer);
-      failStartup(msg.code || 'JOB_HOST_ERROR', msg.message || 'Windows Job Object host failed.');
+      failStartup(msg.code || 'JOB_HOST_ERROR', msg.message || 'Windows Job Object host failed.', msg.tree_verified_absent === true);
     }
   };
 
@@ -588,28 +624,21 @@ export function spawnWindowsManagedProcess(command, args = [], {
     requestStop,
     forceKill,
     isTreeAlive() {
-      if (!workerPid || treeVerifiedAbsent) return false;
-      const obs = callWindowsUtilitySync({ op: 'query_process_identity', pid: workerPid });
-      if (!obs.ok) return true;
-      if (!obs.alive) return false;
-      return !processIdentity || obs.process_identity === processIdentity || obs.access_denied === true;
+      if (!workerPid) return false;
+      // Fail closed unless the Job Object explicitly proved ActiveProcesses === 0.
+      // An absent/reused leader PID alone never proves descendants have exited.
+      return treeVerifiedAbsent !== true;
     },
     async waitTreeAbsent(timeoutMs = 3000) {
-      if (treeVerifiedAbsent) return true;
+      if (treeVerifiedAbsent === true) return true;
       const deadline = Date.now() + timeoutMs;
       while (!settled && Date.now() < deadline) {
         await new Promise(resolve => setTimeout(resolve, 25));
       }
-      if (treeVerifiedAbsent) return true;
-      if (!workerPid) return true;
-      while (Date.now() < deadline) {
-        const obs = callWindowsUtilitySync({ op: 'query_process_identity', pid: workerPid });
-        if (obs.ok && (!obs.alive || (processIdentity && obs.process_identity && obs.process_identity !== processIdentity))) {
-          return true;
-        }
-        await new Promise(resolve => setTimeout(resolve, 25));
-      }
-      return false;
+      if (!workerPid && !contained) return true;
+      // Require verified zero active process count from the Job Object.
+      // Fail closed when proof is unavailable (surviving descendants or host crash).
+      return treeVerifiedAbsent === true;
     },
   };
 }
