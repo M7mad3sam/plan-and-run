@@ -23,6 +23,7 @@ import { prepareRuntimeUpgrade, applyRuntimeUpgrade, verifyRuntimeUpgradeHistory
 import { resolveAcceptanceProfile, acceptanceForPackage, verifyAcceptancePolicySources } from './acceptance-policy.mjs';
 import { preflightAcceptanceCapabilities } from './acceptance-adapters.mjs';
 import { ensureAcceptance, acceptanceMappingPath, acceptanceReviewSchema, acceptanceReviewPrompt, validateAcceptanceReview, compactAcceptance, acceptanceArtifacts, verifyAcceptanceArtifacts, acceptanceProgressInputs } from './acceptance-lifecycle.mjs';
+import { ensurePrivateDirectory, enforcePrivateDirectoryPermissions, writeAtomicPrivateFile, writePrivateFileExclusive } from './platform-fs.mjs';
 
 const runtimeDirectory = path.dirname(fileURLToPath(import.meta.url));
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
@@ -133,19 +134,7 @@ function readJson(file) { return JSON.parse(fs.readFileSync(file, 'utf8')); }
 function sha(file) { return createHash('sha256').update(fs.readFileSync(file)).digest('hex'); }
 export function atomicJson(file, value, beforeReplace) {
   const bytes = JSON.stringify(value, null, 2) + '\n';
-  const temp = `${file}.${randomUUID()}.tmp`;
-  const fd = fs.openSync(temp, 'wx', 0o600);
-  try {
-    try { fs.writeFileSync(fd, bytes); fs.fsyncSync(fd); }
-    finally { fs.closeSync(fd); }
-    // Building/fsyncing the next checkpoint can take time. Recheck the old
-    // state immediately before replacement instead of trusting an earlier read.
-    beforeReplace?.();
-    fs.renameSync(temp, file);
-  } catch (error) {
-    try { fs.unlinkSync(temp); } catch (cleanup) { if (cleanup.code !== 'ENOENT') error.cleanup_error = cleanup.message; }
-    throw error;
-  }
+  writeAtomicPrivateFile(file, bytes, { beforeReplace, unlinkTempOnError: true });
   // Bind exactly the bytes this parent wrote. Re-reading the pathname here
   // could adopt an outside writer's mutation as the next expected checkpoint.
   return createHash('sha256').update(bytes).digest('hex');
@@ -203,7 +192,7 @@ export function loadPlan(options) {
 
 function withLockGuard(plan, action) {
   const guard = path.join(plan.stateDir, 'lock-guard');
-  try { fs.mkdirSync(guard, { mode: 0o700 }); }
+  try { ensurePrivateDirectory(guard, { recursive: false }); }
   catch (e) { if (e.code === 'EEXIST') throw new Error(`Another lock operation is active: ${guard}. If a hard crash left it behind, inspect processes before removing that empty directory.`); throw e; }
   try { return action(); } finally { fs.rmdirSync(guard); }
 }
@@ -218,7 +207,7 @@ function acquireLock(plan, ownSession) {
       fs.unlinkSync(file);
     }
     const owner = { pid: process.pid, worker_pid: null, hostname: os.hostname(), token: randomUUID(), runtime_directory: snapshotRuntime().directory };
-    fs.writeFileSync(file, JSON.stringify(owner), { flag: 'wx', mode: 0o600 });
+    writePrivateFileExclusive(file, JSON.stringify(owner));
     return {
       file, token: owner.token,
       worker(pid) { owner.worker_pid = pid; atomicJson(file, owner); },
@@ -679,8 +668,8 @@ async function execute(argv, lifecycle = {}) {
   }
   if (options.command==='host-check' && (selected[0].manual)) { output(`Incomplete: stopped before package ${selected[0].id}, a manual approval boundary.`); return 2; }
   secureStatePath(plan.root, path.join(plan.stateDir, 'logs'));
-  fs.mkdirSync(path.join(plan.stateDir, 'logs'), { recursive: true, mode: 0o700 });
-  fs.chmodSync(plan.stateDir, 0o700);
+  ensurePrivateDirectory(path.join(plan.stateDir, 'logs'));
+  enforcePrivateDirectoryPermissions(plan.stateDir);
   const lock = acquireLock(plan, lifecycle.ownSession);
   lifecycle.acquired?.();
   const historicalCompleted = Object.entries(plan.state.steps).filter(([,entry])=>entry.status==='completed').map(([id])=>id);

@@ -5,6 +5,7 @@ import { fileURLToPath } from 'node:url';
 import childProcess from 'node:child_process';
 import { acceptanceForPackage } from './acceptance-policy.mjs';
 import { legacyPostgresPreset, localDockerEndpoint } from './acceptance-postgres.mjs';
+import { assertNoSymlinkComponents, writePrivateFileExclusive } from './platform-fs.mjs';
 
 const UUID = /^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/;
 const HASH = /^[a-f0-9]{64}$/;
@@ -19,12 +20,10 @@ function statePath(plan, value) {
   require(typeof value === 'string' && value.length > 0 && !value.includes('\0') && !value.split(path.sep).includes('..'), 'invalid journal path');
   const full = path.isAbsolute(value) ? value : path.resolve(plan.root, value);
   require(full.startsWith(plan.stateDir + path.sep), 'journal or data path escapes this plan state');
-  let current = plan.root;
-  for (const part of path.relative(plan.root, full).split(path.sep)) {
-    require(part !== '..', 'journal path traversal'); current = path.join(current, part);
-    require(!fs.lstatSync(current, { throwIfNoEntry: false })?.isSymbolicLink(), 'journal/data symlink is forbidden');
-  }
-  return full;
+  return assertNoSymlinkComponents(plan.root, full, {
+    onPart: part => require(part !== '..', 'journal path traversal'),
+    onSymlink: () => require(false, 'journal/data symlink is forbidden'),
+  });
 }
 function read(plan, file) {
   file = statePath(plan, file);
@@ -153,7 +152,7 @@ export function sealAcceptanceCleanupJournal(plan, packageId, gate, record) {
   if (fs.existsSync(snapshotFile)) {
     read(plan, snapshotFile);
     require(fs.readFileSync(snapshotFile).equals(bytes), 'existing cleanup snapshot differs');
-  } else fs.writeFileSync(snapshotFile, bytes, { flag: 'wx', mode: 0o600 });
+  } else writePrivateFileExclusive(snapshotFile, bytes);
   return { journal_snapshot_file: path.relative(plan.root, snapshotFile), journal_snapshot_sha256: sha256 };
 }
 function hostJournal(plan, pending, packageId, historical = false) {

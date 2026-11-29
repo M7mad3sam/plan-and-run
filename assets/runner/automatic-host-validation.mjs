@@ -4,6 +4,7 @@ import { fileURLToPath } from 'node:url';
 import { randomUUID } from 'node:crypto';
 import { spawn } from 'node:child_process';
 import { statePath, isolatedEnvironment } from './host-validation.mjs';
+import { ensurePrivateDirectory, openPrivateFileForWrite, writeAtomicPrivateFile, writePrivateFileExclusive } from './platform-fs.mjs';
 
 const HELPER = fileURLToPath(new URL('./host-validation-helper.mjs', import.meta.url));
 const RECIPES = new Set(['npm-checks']);
@@ -11,10 +12,7 @@ const UUID = /^[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}$/;
 const sleep = ms => new Promise(resolve => setTimeout(resolve, ms));
 
 export function writeHostJournal(file, value) {
-  const temporary = `${file}.${randomUUID()}.tmp`;
-  const fd = fs.openSync(temporary, 'wx', 0o600);
-  try { fs.writeFileSync(fd, JSON.stringify(value, null, 2) + '\n'); fs.fsyncSync(fd); } finally { fs.closeSync(fd); }
-  fs.renameSync(temporary, file);
+  writeAtomicPrivateFile(file, JSON.stringify(value, null, 2) + '\n', { unlinkTempOnError: false });
 }
 
 async function verifyHelperIdentity(journal, journalFile) {
@@ -161,7 +159,7 @@ export async function runAutomaticHostValidation({ root, packageId, planHash, ou
   if (signal != null && (typeof signal.aborted !== 'boolean' || typeof signal.addEventListener !== 'function'
       || typeof signal.removeEventListener !== 'function')) throw new Error('Automatic host cancellation requires an AbortSignal.');
   outputDir = statePath(root, outputDir);
-  fs.mkdirSync(outputDir, { recursive: true, mode: 0o700 });
+  ensurePrivateDirectory(outputDir);
   const id = randomUUID();
   const journalFile = statePath(root, path.join(outputDir, `host-${id}-journal.json`));
   const journal = { schema_version: 1, kind: 'automatic-host-validation', id, root, package_id: packageId,
@@ -173,12 +171,12 @@ export async function runAutomaticHostValidation({ root, packageId, planHash, ou
   if (signal?.aborted) { journal.interruption_reason = 'signal'; writeHostJournal(journalFile, journal); return reconcileAutomaticHostValidation({ root, journalFile, onJournal }); }
   // Persist directory ownership before a cancellable helper can mutate it.
   // A hard crash during these synchronous journal writes stays fail-closed.
-  fs.mkdirSync(journal.data_directory, { mode: 0o700 });
-  fs.writeFileSync(path.join(journal.data_directory, '.owner.json'), JSON.stringify({ id }), { flag: 'wx', mode: 0o600 });
+  ensurePrivateDirectory(journal.data_directory, { recursive: false });
+  writePrivateFileExclusive(path.join(journal.data_directory, '.owner.json'), JSON.stringify({ id }));
   const dataStat = fs.lstatSync(journal.data_directory);
   journal.data = { directory: journal.data_directory, id, device: dataStat.dev, inode: dataStat.ino };
   writeHostJournal(journalFile, journal);
-  const log = fs.openSync(path.join(outputDir, `host-${id}-helper.log`), 'wx', 0o600);
+  const log = openPrivateFileForWrite(path.join(outputDir, `host-${id}-helper.log`));
   const child = spawn(process.execPath, [HELPER, journalFile, id], {
     cwd: root, env: { ...isolatedEnvironment('<host-helper>'), PATH: process.env.PATH }, detached: true, shell: false,
     stdio: ['ignore', log, log, 'ipc'],

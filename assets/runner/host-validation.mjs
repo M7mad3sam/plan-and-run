@@ -3,6 +3,7 @@ import path from 'node:path';
 import os from 'node:os';
 import { createHash, randomUUID } from 'node:crypto';
 import { execFileSync, spawnSync } from 'node:child_process';
+import { ensurePrivateDirectory, enforcePrivateDirectoryPermissions, openPrivateFileForWrite, writePrivateFileExclusive } from './platform-fs.mjs';
 
 const COMMANDS = [['npm', 'test'], ['npm', 'run', 'check']];
 const HASH = /^[a-f0-9]{64}$/;
@@ -149,7 +150,7 @@ export function captureHostValidation({ root, packageId, planHash, outputDir, mu
   if (recipeId !== 'npm-checks') throw new Error('Unknown or unauthorized host recipe.');
   if (automatic && automatic.recipeId !== recipeId) throw new Error('Automatic host recipe does not match capture recipe.');
   outputDir = statePath(root, outputDir);
-  fs.mkdirSync(outputDir, { recursive: true, mode: 0o700 });
+  ensurePrivateDirectory(outputDir);
   const npm = npmCli();
   const source = snapshotSource(root, mutablePaths);
   const createdAt = new Date().toISOString();
@@ -167,12 +168,12 @@ export function captureHostValidation({ root, packageId, planHash, outputDir, mu
     }
     onJournal({ data: automatic.data });
   }
-  fs.chmodSync(dataDirectory, 0o700);
+  enforcePrivateDirectoryPermissions(dataDirectory);
   const hostContext = automatic ? snapshotHostContext(root) : null;
   const env = isolatedEnvironment(dataDirectory);
   const run = (argv, index, environment = env) => {
     const logFile = statePath(root, path.join(outputDir, `${prefix}-${index + 1}.log`));
-    const fd = fs.openSync(logFile, 'wx', 0o600);
+    const fd = openPrivateFileForWrite(logFile);
     onJournal({ check: { index, argv, log_file: path.relative(root, logFile), phase: 'pending' } });
     let result;
     try {
@@ -206,7 +207,7 @@ export function captureHostValidation({ root, packageId, planHash, outputDir, mu
     ...(hostContext ? { host_context: hostContext, automatic: { id: automatic.id, recipe_id: automatic.recipeId, cleanup_verified: false } } : {}) };
   const file = statePath(root, path.join(outputDir, `${prefix}-host-validation.json`));
   if (automatic) onJournal({ phase: 'evidence_pending', evidence_file: file });
-  fs.writeFileSync(file, JSON.stringify(evidence, null, 2) + '\n', { flag: 'wx', mode: 0o600 });
+  writePrivateFileExclusive(file, JSON.stringify(evidence, null, 2) + '\n');
   return { file, evidence, summary: summary(evidence) };
 }
 

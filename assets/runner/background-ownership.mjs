@@ -3,6 +3,7 @@ import path from 'node:path';
 import os from 'node:os';
 import { createHash } from 'node:crypto';
 import { spawnSync } from 'node:child_process';
+import { assertNoSymlinkComponents, ensurePrivateDirectory } from './platform-fs.mjs';
 
 const UUID = /^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/;
 const HASH = /^[a-f0-9]{64}$/;
@@ -12,12 +13,7 @@ const require = (ok, message) => { if (!ok) throw Object.assign(new Error(`Backg
 function safe(root, file) {
   file = path.resolve(file);
   require(file.startsWith(path.join(root, '.codex-plan-runner') + path.sep), 'ownership path escapes runner state');
-  let current = root;
-  for (const part of path.relative(root, file).split(path.sep)) {
-    current = path.join(current, part);
-    require(!fs.lstatSync(current, { throwIfNoEntry: false })?.isSymbolicLink(), 'ownership path contains a symlink');
-  }
-  return file;
+  return assertNoSymlinkComponents(root, file, { onSymlink: () => require(false, 'ownership path contains a symlink') });
 }
 function read(root, file) {
   safe(root, file);
@@ -135,9 +131,9 @@ export function inspectBackgroundOwnership({ root, stateDir, planId = path.basen
 /** Serialize publication with the same guard used by foreground lock changes. */
 export function publishBackgroundSession({ root, stateDir, planId }, publish) {
   root = fs.realpathSync(root); stateDir = safe(root, path.resolve(root, stateDir));
-  fs.mkdirSync(stateDir, { recursive: true, mode: 0o700 });
+  ensurePrivateDirectory(stateDir);
   const guard = safe(root, path.join(stateDir, 'lock-guard'));
-  try { fs.mkdirSync(guard, { mode: 0o700 }); }
+  try { ensurePrivateDirectory(guard, { recursive: false }); }
   catch (error) { if (error.code === 'EEXIST') require(false, 'another lock/admission operation is active'); throw error; }
   try {
     inspectBackgroundOwnership({ root, stateDir, planId });

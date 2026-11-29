@@ -7,6 +7,7 @@ import { migrateRecoveryState, protectedArtifacts, snapshotRuntime } from './rec
 import { strictPlanArtifacts, runtimeTreeArtifacts, runtimeArtifact } from './runtime-artifacts.mjs';
 import { verifyUnattendedCleanup } from './unattended-cleanup.mjs';
 import { inspectBackgroundOwnership } from './background-ownership.mjs';
+import { ensurePrivateDirectory, openPrivateFileForWrite } from './platform-fs.mjs';
 
 const HASH = /^[a-f0-9]{64}$/;
 const digest = value => createHash('sha256').update(value).digest('hex');
@@ -36,11 +37,11 @@ function privateDirectory(plan) {
   require(fs.realpathSync(plan.stateDir) === plan.stateDir, 'state directory must not be a symlink');
   const directory = path.join(plan.stateDir, 'runtime-upgrades');
   if (fs.existsSync(directory)) require(fs.lstatSync(directory).isDirectory() && fs.realpathSync(directory) === directory, 'upgrade directory must be a regular directory');
-  else fs.mkdirSync(directory, { mode: 0o700 });
+  else ensurePrivateDirectory(directory, { recursive: false });
   return directory;
 }
 function immutable(file, bytes) {
-  const fd = fs.openSync(file, 'wx', 0o600);
+  const fd = openPrivateFileForWrite(file);
   try { fs.writeFileSync(fd, bytes); fs.fsyncSync(fd); } finally { fs.closeSync(fd); }
 }
 function ensureImmutable(file, bytes) {

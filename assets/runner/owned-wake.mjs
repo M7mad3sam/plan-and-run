@@ -3,6 +3,7 @@ import path from 'node:path';
 import { randomUUID } from 'node:crypto';
 import childProcess from 'node:child_process';
 import { backgroundProcessIdentity } from './background-ownership.mjs';
+import { assertNoSymlinkComponents, ensurePrivateDirectory, isPrivateFileMode, openPrivateFileForWrite } from './platform-fs.mjs';
 
 // A lease belongs to this live controller. Signals use only its ChildProcess.
 const HELPER = '/usr/bin/caffeinate';
@@ -14,16 +15,13 @@ function safePath(root, file) {
   file = path.resolve(root, file);
   if (!file.startsWith(path.join(root, '.codex-plan-runner') + path.sep)) throw failure('Wake journal must be within runner state.', 'WAKE_PATH');
   const directories = [];
-  let current = root;
-  for (const part of path.relative(root, file).split(path.sep)) {
-    current = path.join(current, part);
-    const stat = fs.lstatSync(current, { throwIfNoEntry: false });
-    if (stat?.isSymbolicLink()) throw failure('Wake journal symlink is forbidden.', 'WAKE_PATH');
-    if (current !== file && stat) {
+  assertNoSymlinkComponents(root, file, {
+    onSymlink: () => { throw failure('Wake journal symlink is forbidden.', 'WAKE_PATH'); },
+    onParent: (current, stat) => {
       if (!stat.isDirectory()) throw failure('Wake journal parent is not a directory.', 'WAKE_PATH');
       directories.push({ file: current, inode: stat.ino, device: stat.dev });
-    }
-  }
+    },
+  });
   return { file, directories };
 }
 
@@ -37,7 +35,7 @@ function journalWriter(root, file, identity) {
   const verify = () => {
     parents();
     const stat = fs.lstatSync(file, { throwIfNoEntry: false });
-    if (!stat?.isFile() || stat.nlink !== 1 || (stat.mode & 0o777) !== 0o600) throw failure('Wake journal is missing or is not a private unlinked regular file.', 'WAKE_JOURNAL');
+    if (!stat?.isFile() || stat.nlink !== 1 || !isPrivateFileMode(stat)) throw failure('Wake journal is missing or is not a private unlinked regular file.', 'WAKE_JOURNAL');
     if (stat.ino !== publishedIdentity?.inode || stat.dev !== publishedIdentity?.device) throw failure('Wake journal file ownership changed.', 'WAKE_JOURNAL');
     const bytes = fs.readFileSync(file, 'utf8');
     const saved = JSON.parse(bytes);
@@ -49,7 +47,7 @@ function journalWriter(root, file, identity) {
     const temporary = file + '.' + randomUUID() + '.tmp';
     let inode, device;
     try {
-      const fd = fs.openSync(temporary, 'wx', 0o600);
+      const fd = openPrivateFileForWrite(temporary);
       try {
         const stat = fs.fstatSync(fd); inode = stat.ino; device = stat.dev;
         fs.writeFileSync(fd, bytes); fs.fsyncSync(fd);
@@ -85,7 +83,7 @@ export async function startOwnedWake({ root, journalFile, enabled = process.plat
   if (typeof enabled !== 'boolean' || typeof onUnexpectedExit !== 'function') throw new TypeError('Wake enabled and loss observer must have explicit boolean/function types.');
   root = fs.realpathSync(root); journalFile = safePath(root, journalFile).file;
   if (enabled && process.platform !== 'darwin') throw new Error('Native idle-sleep inhibition is available here only on macOS.');
-  fs.mkdirSync(path.dirname(journalFile), { recursive: true, mode: 0o700 });
+  ensurePrivateDirectory(path.dirname(journalFile));
   const record = { schema_version: 1, kind: 'background-wake', id: randomUUID(), owner_pid: process.pid,
     platform: process.platform, helper: HELPER, args: ['-i', '-w', String(process.pid)], phase: enabled ? 'planned' : 'disabled',
     pid: null, created_at: new Date().toISOString(), cleanup_verified: !enabled };
