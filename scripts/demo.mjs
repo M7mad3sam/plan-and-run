@@ -90,7 +90,7 @@ function main() {
     GIT_CONFIG_GLOBAL: nullDevice,
   };
   const command = (executable, args, cwd = root) => {
-    const result = spawnSync(executable, args, { cwd, env, encoding: 'utf8', timeout: 60000, windowsHide: true });
+    const result = spawnSync(executable, args, { cwd, env, encoding: 'utf8', timeout: process.platform === 'win32' ? 120000 : 60000, windowsHide: true });
     if (result.error) throw result.error;
     assert.equal(result.status, 0, `${path.basename(executable)} ${args[0]} failed:\n${result.stdout}\n${result.stderr}`);
     return result.stdout;

@@ -228,7 +228,7 @@ export function spawnManagedProcess(command, args, {
   stdio = ['pipe', 'pipe', 'pipe'],
   resolve = false,
   autoResume = false,
-  startupTimeoutMs = 20000,
+  startupTimeoutMs = 45000,
   resumeTimeoutMs = 30000,
 } = {}) {
   if (process.platform === 'win32') {
