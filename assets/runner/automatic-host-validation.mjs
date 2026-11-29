@@ -2,9 +2,9 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { randomUUID } from 'node:crypto';
-import { spawn } from 'node:child_process';
 import { statePath, isolatedEnvironment } from './host-validation.mjs';
 import { ensurePrivateDirectory, openPrivateFileForWrite, writeAtomicPrivateFile, writePrivateFileExclusive } from './platform-fs.mjs';
+import { probeProcessPresence, probeManagedGroupAbsent, reapManagedGroup, signalManagedGroup, spawnManagedProcess } from './platform-process.mjs';
 
 const HELPER = fileURLToPath(new URL('./host-validation-helper.mjs', import.meta.url));
 const RECIPES = new Set(['npm-checks']);
@@ -20,7 +20,7 @@ async function verifyHelperIdentity(journal, journalFile) {
   if (!Number.isInteger(expected.pid) || expected.pid < 1 || expected.pid !== expected.pgid || expected.helper !== HELPER || expected.id !== journal.id) {
     throw new Error('Host process identity changed; refusing to signal an unrelated process.');
   }
-  try { process.kill(expected.pid, 0); } catch (error) { if (error.code === 'ESRCH') return false; throw error; }
+  if (!probeProcessPresence(expected.pid)) return false;
   const challenge = randomUUID();
   const request = journalFile.replace('-journal.json', '-control-request.json');
   const response = journalFile.replace('-journal.json', '-control-response.json');
@@ -30,44 +30,23 @@ async function verifyHelperIdentity(journal, journalFile) {
       const reply = JSON.parse(fs.readFileSync(response, 'utf8'));
       if (reply.id === journal.id && reply.challenge === challenge && reply.pid === expected.pid) return true;
     } catch (error) { if (error.code !== 'ENOENT') throw error; }
-    try { process.kill(expected.pid, 0); } catch (error) { if (error.code === 'ESRCH') return false; throw error; }
+    if (!probeProcessPresence(expected.pid)) return false;
     await sleep(25);
   }
   throw new Error('Host process did not answer its ownership challenge; refusing to signal an unknown process.');
 }
 
 async function groupExists(pid) {
-  // Darwin can report EPERM while a terminated group contains only zombies.
-  // Re-probe without signalling: only ESRCH proves absence. A persistent
-  // permission error or a still-live orphan group remains a hard stop.
-  const deadline = Date.now() + 1000;
-  while (true) {
-    try { process.kill(-pid, 0); return true; }
-    catch (error) {
-      if (error.code === 'ESRCH') return false;
-      if (error.code !== 'EPERM' || Date.now() >= deadline) throw error;
-    }
-    await sleep(25);
-  }
+  return probeManagedGroupAbsent(pid, { deadline: Date.now() + 1000, pollMs: 25 });
 }
 
 async function signalExitedHelperGroup(pid) {
-  if (!await groupExists(pid)) return;
-  try { process.kill(-pid, 'SIGKILL'); }
-  catch (error) {
-    if (error.code === 'ESRCH') return;
-    if (error.code !== 'EPERM') throw error;
-    // A terminated group can become unsignalable while Darwin reaps its last
-    // members. Permission denial is not absence: require a later ESRCH probe.
-    const deadline = Date.now() + 1000;
-    while (Date.now() < deadline) {
-      if (!await groupExists(pid)) return;
-      await sleep(25);
-    }
-    throw error;
-  }
-  for (let index = 0; index < 40 && await groupExists(pid); index++) await sleep(25);
-  if (await groupExists(pid)) throw new Error('Owned host process group remains after helper exit.');
+  return reapManagedGroup(pid, {
+    timeoutMs: 1000,
+    pollMs: 25,
+    retryAfterEperm: true,
+    survivedMessage: 'Owned host process group remains after helper exit.',
+  });
 }
 
 async function stopOwnedProcess(journal, journalFile) {
@@ -77,9 +56,9 @@ async function stopOwnedProcess(journal, journalFile) {
     if (await groupExists(expected.pgid)) throw new Error('Orphan host process group has no verifiable leader; inspect it before resuming.');
     return;
   }
-  try { process.kill(-expected.pgid, 'SIGTERM'); } catch (error) { if (error.code !== 'ESRCH') throw error; }
+  signalManagedGroup(expected.pgid, 'SIGTERM');
   await sleep(150);
-  try { process.kill(-expected.pgid, 'SIGKILL'); } catch (error) { if (error.code !== 'ESRCH') throw error; }
+  signalManagedGroup(expected.pgid, 'SIGKILL');
   for (let index = 0; index < 40 && await groupExists(expected.pgid); index++) await sleep(25);
   if (await groupExists(expected.pgid)) throw new Error('Owned host process group remains after cancellation.');
 }
@@ -177,17 +156,18 @@ export async function runAutomaticHostValidation({ root, packageId, planHash, ou
   journal.data = { directory: journal.data_directory, id, device: dataStat.dev, inode: dataStat.ino };
   writeHostJournal(journalFile, journal);
   const log = openPrivateFileForWrite(path.join(outputDir, `host-${id}-helper.log`));
-  const child = spawn(process.execPath, [HELPER, journalFile, id], {
-    cwd: root, env: { ...isolatedEnvironment('<host-helper>'), PATH: process.env.PATH }, detached: true, shell: false,
+  const managed = spawnManagedProcess(process.execPath, [HELPER, journalFile, id], {
+    cwd: root, env: { ...isolatedEnvironment('<host-helper>'), PATH: process.env.PATH },
     stdio: ['ignore', log, log, 'ipc'],
   });
+  const child = managed.child;
   fs.closeSync(log);
   const ended = new Promise(resolve => { child.once('error', error => resolve({ error })); child.once('close', (code, childSignal) => resolve({ code, signal: childSignal })); });
   let cancellation, signalFailure, forceTimer;
   const signalGroup = childSignal => {
     if (!Number.isInteger(child.pid) || child.pid < 1) return;
-    try { process.kill(-child.pid, childSignal); }
-    catch (error) { if (error.code !== 'ESRCH') signalFailure ||= error; }
+    try { signalManagedGroup(child.pid, childSignal); }
+    catch (error) { signalFailure ||= error; }
   };
   const abort = reason => {
     cancellation ||= reason;

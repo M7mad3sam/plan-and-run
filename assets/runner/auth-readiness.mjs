@@ -3,6 +3,7 @@ import path from 'node:path';
 import os from 'node:os';
 import { createHash } from 'node:crypto';
 import { spawnSync } from 'node:child_process';
+import { resolveExecutable } from './platform-process.mjs';
 
 const hash = value => createHash('sha256').update(value).digest('hex');
 const ownObject = value => value && typeof value === 'object' && !Array.isArray(value);
@@ -110,11 +111,7 @@ function merge(a, b) {
 }
 function executableIdentity(bin, root, env) {
   check(typeof bin === 'string' && bin && !bin.includes('\0'), 'A Codex executable is required for local authentication preflight.');
-  const candidates = bin.includes(path.sep) ? [path.resolve(root, bin)] : (env.PATH || '').split(path.delimiter).map(dir => path.resolve(dir, bin));
-  for (const file of candidates) {
-    try { fs.accessSync(file, fs.constants.X_OK); if (!fs.statSync(file).isFile()) continue; const resolved = fs.realpathSync(file); return {path:resolved,sha256:hash(fs.readFileSync(resolved))}; } catch {}
-  }
-  throw new Error('The selected Codex executable is unavailable; install or select it outside this runner before retrying.');
+  return resolveExecutable(bin, { root, env, missingMessage: 'The selected Codex executable is unavailable; install or select it outside this runner before retrying.' });
 }
 function localConfiguration({root,profile,env,systemConfig}) {
   const home = path.resolve(env.CODEX_HOME || path.join(os.homedir(), '.codex'));

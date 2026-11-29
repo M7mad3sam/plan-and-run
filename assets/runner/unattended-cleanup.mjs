@@ -6,6 +6,7 @@ import childProcess from 'node:child_process';
 import { acceptanceForPackage } from './acceptance-policy.mjs';
 import { legacyPostgresPreset, localDockerEndpoint } from './acceptance-postgres.mjs';
 import { assertNoSymlinkComponents, writePrivateFileExclusive } from './platform-fs.mjs';
+import { probeProcessPresence, probeManagedGroupPresence } from './platform-process.mjs';
 
 const UUID = /^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/;
 const HASH = /^[a-f0-9]{64}$/;
@@ -41,13 +42,11 @@ function source(value) {
   require(hash(JSON.stringify(inventory)) === sha256, 'ownership evidence source inventory hash mismatch');
   return sha256;
 }
-function absent(pid) {
-  try { process.kill(pid, 0); require(false, 'recorded process or process group is still present; inspect without signalling a saved PID'); }
-  catch (error) {
-    if (error.code === 'ESRCH') return;
-    if (error.code === 'UNATTENDED_CLEANUP_UNVERIFIED') throw error;
-    require(false, `process absence could not be established (${error.code || 'unknown'}); no signal was sent`);
-  }
+function assertAbsent(probe, id) {
+  let present;
+  try { present = probe(id); }
+  catch (error) { require(false, `process absence could not be established (${error.code || 'unknown'}); no signal was sent`); }
+  require(!present, 'recorded process or process group is still present; inspect without signalling a saved PID');
 }
 function processAbsent(record, journal, helper, historical = false) {
   if (record === null || record === undefined) return;
@@ -55,7 +54,10 @@ function processAbsent(record, journal, helper, historical = false) {
     && record.id === journal.id && record.helper === helper, 'saved process ownership identity mismatch');
   // Terminal historical receipts predate this run. Their PIDs may be reused;
   // never convert those saved numbers into claims about current ownership.
-  if (!historical) for (const pid of [record.pid, -record.pgid]) absent(pid);
+  if (!historical) {
+    assertAbsent(probeProcessPresence, record.pid);
+    assertAbsent(probeManagedGroupPresence, record.pgid);
+  }
 }
 function childrenAbsent(journal, historical) {
   if (journal.owned_children === undefined) return;
@@ -65,10 +67,10 @@ function childrenAbsent(journal, historical) {
     require(child && ['server', 'browser'].includes(child.kind) && Number.isSafeInteger(child.pid) && child.pid > 1
       && Number.isSafeInteger(child.pgid) && child.pgid > 1 && (!journal.process || child.pgid === journal.process.pgid),
     'owned child process identity is malformed');
-    groups.add(child.pgid); if (!historical) absent(child.pid);
+    groups.add(child.pgid); if (!historical) assertAbsent(probeProcessPresence, child.pid);
   }
   require(groups.size <= 1, 'owned browser children have mismatched helper groups');
-  if (!historical) for (const group of groups) absent(-group);
+  if (!historical) for (const group of groups) assertAbsent(probeManagedGroupPresence, group);
 }
 function fixtureClean(fixture, cleanup, { kind, packageId, planHash, purpose, historical = false }) {
   if (!fixture) { require(!cleanup, 'cleanup record has no owned fixture'); return; }

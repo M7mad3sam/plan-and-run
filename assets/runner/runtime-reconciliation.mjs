@@ -8,6 +8,7 @@ import { strictPlanArtifacts, runtimeTreeArtifacts, runtimeArtifact } from './ru
 import { verifyUnattendedCleanup } from './unattended-cleanup.mjs';
 import { inspectBackgroundOwnership } from './background-ownership.mjs';
 import { ensurePrivateDirectory, openPrivateFileForWrite } from './platform-fs.mjs';
+import { isLockOwnerOrWorkerActive } from './platform-process.mjs';
 
 const HASH = /^[a-f0-9]{64}$/;
 const digest = value => createHash('sha256').update(value).digest('hex');
@@ -15,10 +16,6 @@ const encode = value => JSON.stringify(value, null, 2) + '\n';
 const require = (condition, message) => { if (!condition) throw new Error(`Runtime reconciliation: ${message}`); };
 const json = file => JSON.parse(fs.readFileSync(file, 'utf8'));
 const same = (a, b) => JSON.stringify(a) === JSON.stringify(b);
-const alive = pid => {
-  if (!Number.isInteger(pid) || pid === 0) return false;
-  try { process.kill(pid, 0); return true; } catch (error) { return error.code !== 'ESRCH'; }
-};
 
 function repositoryFile(root, relative, { optional = false } = {}) {
   require(typeof relative === 'string' && relative.length > 0, 'missing artifact path');
@@ -63,7 +60,7 @@ export function assertRuntimeIdle(plan, runtime) {
       const owner = json(repositoryFile(plan.root, file));
       if (owner.runtime_directory && owner.runtime_directory !== runtime.directory) continue;
       require(owner.hostname === os.hostname() && Number.isInteger(owner.pid) && owner.pid > 0 && typeof owner.token === 'string', `unrecognized runner lock: ${file}`);
-      require(!alive(owner.pid) && !alive(owner.worker_pid) && !alive(-owner.worker_pid), `another runner or worker may use this runtime: ${file}`);
+      require(!isLockOwnerOrWorkerActive(owner), `another runner or worker may use this runtime: ${file}`);
     }
     // Controllers may own a runtime before its plan lock or state exists.
     const background = inspectBackgroundOwnership({ root: plan.root, stateDir: directory, planId: name });

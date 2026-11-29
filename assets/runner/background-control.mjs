@@ -7,6 +7,7 @@ import { redact } from './failure-report.mjs';
 import { startOwnedWake } from './owned-wake.mjs';
 import { backgroundProcessIdentity, publishBackgroundSession } from './background-ownership.mjs';
 import { assertNoSymlinkComponents, ensurePrivateDirectory, openPrivateFileForWrite, readPrivateRegularBytes, writeAtomicPrivateFile, writePrivateFileExclusive } from './platform-fs.mjs';
+import { probeProcessPresence } from './platform-process.mjs';
 
 const ownDirectory = path.dirname(fileURLToPath(import.meta.url));
 const uuid = /^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/;
@@ -39,8 +40,7 @@ function atomic(file, value) {
 function read(file) { return JSON.parse(privateBytes(file).toString('utf8')); }
 function exists(pid) {
   if (!Number.isSafeInteger(pid) || pid < 1) return false;
-  try { process.kill(pid, 0); return true; }
-  catch (error) { if (error.code === 'ESRCH') return false; throw error; }
+  return probeProcessPresence(pid);
 }
 function paths(sessionFile) {
   sessionFile = path.resolve(sessionFile);

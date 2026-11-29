@@ -2,7 +2,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import os from 'node:os';
 import { createHash, randomUUID } from 'node:crypto';
-import { spawn, execFileSync } from 'node:child_process';
+import { execFileSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { verifyUnattendedCleanup } from './unattended-cleanup.mjs';
 import { inspectBackgroundOwnership } from './background-ownership.mjs';
@@ -24,6 +24,7 @@ import { resolveAcceptanceProfile, acceptanceForPackage, verifyAcceptancePolicyS
 import { preflightAcceptanceCapabilities } from './acceptance-adapters.mjs';
 import { ensureAcceptance, acceptanceMappingPath, acceptanceReviewSchema, acceptanceReviewPrompt, validateAcceptanceReview, compactAcceptance, acceptanceArtifacts, verifyAcceptanceArtifacts, acceptanceProgressInputs } from './acceptance-lifecycle.mjs';
 import { ensurePrivateDirectory, enforcePrivateDirectoryPermissions, writeAtomicPrivateFile, writePrivateFileExclusive } from './platform-fs.mjs';
+import { isSupportedRuntimePlatform, isLockOwnerOrWorkerActive, isWorkerTreeActive, spawnManagedProcess } from './platform-process.mjs';
 
 const runtimeDirectory = path.dirname(fileURLToPath(import.meta.url));
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
@@ -152,10 +153,6 @@ function inside(root, relative) {
 }
 function git(root, ...args) { return execFileSync('git', ['-C', root, ...args], { encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] }).trim(); }
 function source(root) { return { head: git(root, 'rev-parse', 'HEAD'), branch: git(root, 'branch', '--show-current'), dirty: Boolean(git(root, 'status', '--porcelain')) }; }
-function alive(pid) {
-  if (!Number.isInteger(pid) || pid === 0) return false;
-  try { process.kill(pid, 0); return true; } catch (e) { return e.code !== 'ESRCH'; }
-}
 
 export function loadPlan(options) {
   const root = fs.realpathSync(options.repo);
@@ -203,7 +200,7 @@ function acquireLock(plan, ownSession) {
     if (fs.existsSync(file)) {
       const owner = readJson(file);
       if (owner.hostname !== os.hostname() || !Number.isInteger(owner.pid) || !owner.token) throw new Error(`Unrecognized lock; inspect ${file}`);
-      if (alive(owner.pid) || alive(owner.worker_pid) || (owner.worker_pid && alive(-owner.worker_pid))) throw new Error(`Another runner or its worker is still active (runner ${owner.pid}, worker ${owner.worker_pid || 'none'}).`);
+      if (isLockOwnerOrWorkerActive(owner)) throw new Error(`Another runner or its worker is still active (runner ${owner.pid}, worker ${owner.worker_pid || 'none'}).`);
       fs.unlinkSync(file);
     }
     const owner = { pid: process.pid, worker_pid: null, hostname: os.hostname(), token: randomUUID(), runtime_directory: snapshotRuntime().directory };
@@ -211,7 +208,7 @@ function acquireLock(plan, ownSession) {
     return {
       file, token: owner.token,
       worker(pid) { owner.worker_pid = pid; atomicJson(file, owner); },
-      release() { if (owner.worker_pid && (alive(owner.worker_pid) || alive(-owner.worker_pid))) throw new Error('Owned worker cleanup remains unresolved; preserving runner lock.'); withLockGuard(plan, () => { if (readJson(file).token !== owner.token) throw new Error('Lock ownership changed.'); fs.unlinkSync(file); }); }
+      release() { if (isWorkerTreeActive(owner.worker_pid)) throw new Error('Owned worker cleanup remains unresolved; preserving runner lock.'); withLockGuard(plan, () => { if (readJson(file).token !== owner.token) throw new Error('Lock ownership changed.'); fs.unlinkSync(file); }); }
     };
   });
 }
@@ -321,14 +318,12 @@ async function runAttempt({ plan, options, step, entry, attemptId, lock, signal,
     if (event.type === 'turn.failed') turnFailed = true;
     if (event.type === 'error' || event.type === 'turn.failed') errors.push(event);
   };
-  let child, killTimer, timeout, code = 1, exitSignal, spawnError, protectionError;
-  const killGroup = sig => {
-    if (!child?.pid) return;
-    try { process.kill(-child.pid, sig); } catch (e) { if (e.code !== 'ESRCH') child.kill(sig); }
-  };
+  let managed, child, killTimer, timeout, code = 1, exitSignal, spawnError, protectionError;
+  const killGroup = sig => { managed?.signalTree(sig); };
   const stop = () => { killGroup('SIGTERM'); if (!killTimer) killTimer = setTimeout(() => killGroup('SIGKILL'), 5000); };
   try {
-    child = spawn(options.codexBin, args, { cwd: plan.root, env: { ...process.env, CODEX_PLAN_WORKER: '1', CODEX_PLAN_ROLE: role, ...(role === 'supervisor' ? { CODEX_RECOVERY_SUPERVISOR: '1' } : {}) }, detached: true, shell: false, stdio: ['pipe', 'pipe', 'pipe'] });
+    managed = spawnManagedProcess(options.codexBin, args, { cwd: plan.root, env: { ...process.env, CODEX_PLAN_WORKER: '1', CODEX_PLAN_ROLE: role, ...(role === 'supervisor' ? { CODEX_RECOVERY_SUPERVISOR: '1' } : {}) }, stdio: ['pipe', 'pipe', 'pipe'] });
+    child = managed.child;
     lock.worker(child.pid || null);
     signal.addEventListener('abort', stop, { once: true });
     if (signal.aborted) stop();
@@ -364,10 +359,8 @@ async function runAttempt({ plan, options, step, entry, attemptId, lock, signal,
     killGroup('SIGKILL');
     let cleanupError;
     try {
-      if (child?.pid) {
-        const deadline = Date.now() + 3000;
-        while (alive(-child.pid) && Date.now() < deadline) await new Promise(resolve => setTimeout(resolve, 25));
-        if (alive(-child.pid)) throw new Error('Owned worker process group survived cleanup; inspect retained runner lock.');
+      if (managed?.pid) {
+        if (!await managed.waitTreeAbsent(3000)) throw new Error('Owned worker process group survived cleanup; inspect retained runner lock.');
       }
       lock.worker(null);
     } catch (error) { cleanupError = error; }
@@ -643,7 +636,7 @@ async function execute(argv, lifecycle = {}) {
       capabilityProbe: request => { const probe=preflightAcceptanceCapabilities({root:plan.root,...request}); if (probe?.passed===false || probe?.ready===false || probe?.blockers?.length) throw new Error(`Fixed capability preflight failed: ${(probe.blockers || []).join('; ')}`); return {...probe,ready:true}; },
       authProbe: () => probeLocalAuthentication({codexBin:options.codexBin,profile:options.profile,root:plan.root})});
     const version=process.versions.node.split('.').map(Number);
-    if (!['darwin','linux'].includes(process.platform) || version[0]<22 || version[0]===22 && version[1]<13) { result.errors.push({kind:'runtime',message:'Requires macOS/Linux and Node.js 22.13 or later.'}); result.ready=false; }
+    if (!isSupportedRuntimePlatform() || version[0]<22 || version[0]===22 && version[1]<13) { result.errors.push({kind:'runtime',message:'Requires macOS/Linux and Node.js 22.13 or later.'}); result.ready=false; }
     if (plan.fingerprint() !== plan.planHash || snapshotRuntime().hash !== runtime.hash) throw new Error('Plan/runtime changed during preflight.');
     if (plan.state.recovery?.dependency_hash && snapshotDependencies(plan.root).sha256 !== plan.state.recovery.dependency_hash) throw new Error('Installed dependency identity changed since migration.');
     if (plan.state.recovery?.recipe_config_hash && recipeConfiguration(plan.root) !== plan.state.recovery.recipe_config_hash) throw new Error('Reviewed npm recipe script configuration changed since migration.');

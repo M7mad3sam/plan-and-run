@@ -4,6 +4,7 @@ import os from 'node:os';
 import { createHash, randomUUID } from 'node:crypto';
 import { execFileSync, spawnSync } from 'node:child_process';
 import { ensurePrivateDirectory, enforcePrivateDirectoryPermissions, openPrivateFileForWrite, writePrivateFileExclusive } from './platform-fs.mjs';
+import { signalManagedGroup } from './platform-process.mjs';
 
 const COMMANDS = [['npm', 'test'], ['npm', 'run', 'check']];
 const HASH = /^[a-f0-9]{64}$/;
@@ -183,7 +184,7 @@ export function captureHostValidation({ root, packageId, planHash, outputDir, mu
       // npm scripts may create test workers. Clean the isolated process group
       // after exit/timeout so surviving descendants cannot affect later checks.
       if (result.pid && !automatic) {
-        try { process.kill(-result.pid, 'SIGKILL'); } catch (error) { if (error.code !== 'ESRCH') throw error; }
+        signalManagedGroup(result.pid, 'SIGKILL');
       }
       if (result.error) fs.writeSync(fd, `\nHost validation process error: ${result.error.code || 'UNKNOWN'}\n`);
     } finally { fs.closeSync(fd); }

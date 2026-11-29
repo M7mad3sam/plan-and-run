@@ -194,7 +194,7 @@ export function migrateRecoveryState(state, { policyHash, runtimeHash }) {
 
 /** Runtime identity is separate from the immutable plan and worker-contract hash algorithm. */
 export function snapshotRuntime(directory = runtimeDirectory) {
-  const files = fs.readdirSync(directory).filter(name => (/\.(?:mjs|json)$/.test(name) && !name.endsWith('.test.mjs')) || name === 'acceptance-fixtures.md').sort().map(name => path.join(directory, name));
+  const files = fs.readdirSync(directory).filter(name => (/\.(?:mjs|json|cs|ps1)$/.test(name) && !name.endsWith('.test.mjs')) || name === 'acceptance-fixtures.md').sort().map(name => path.join(directory, name));
   const wrapper = path.resolve(directory, '../run.mjs');
   if (fs.existsSync(wrapper)) files.push(wrapper);
   const inventory = files.map(file => {
