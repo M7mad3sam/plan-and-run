@@ -2,7 +2,8 @@ import fs from 'node:fs';
 import path from 'node:path';
 import os from 'node:os';
 import { createHash } from 'node:crypto';
-import { spawnSync } from 'node:child_process';
+import { assertNoSymlinkComponents, ensurePrivateDirectory } from './platform-fs.mjs';
+import { probeProcessPresence, probeManagedGroupPresence, queryProcessIdentity } from './platform-process.mjs';
 
 const UUID = /^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/;
 const HASH = /^[a-f0-9]{64}$/;
@@ -12,12 +13,7 @@ const require = (ok, message) => { if (!ok) throw Object.assign(new Error(`Backg
 function safe(root, file) {
   file = path.resolve(file);
   require(file.startsWith(path.join(root, '.codex-plan-runner') + path.sep), 'ownership path escapes runner state');
-  let current = root;
-  for (const part of path.relative(root, file).split(path.sep)) {
-    current = path.join(current, part);
-    require(!fs.lstatSync(current, { throwIfNoEntry: false })?.isSymbolicLink(), 'ownership path contains a symlink');
-  }
-  return file;
+  return assertNoSymlinkComponents(root, file, { onSymlink: () => require(false, 'ownership path contains a symlink') });
 }
 function read(root, file) {
   safe(root, file);
@@ -28,17 +24,14 @@ function read(root, file) {
 }
 function alive(pid) {
   require(Number.isSafeInteger(pid) && pid > 1, 'invalid saved process identity');
-  try { process.kill(pid, 0); return true; }
-  catch (error) { if (error.code === 'ESRCH') return false; require(false, `process absence is unknown (${error.code}); no signal was sent`); }
+  try { return probeProcessPresence(pid); }
+  catch (error) { require(false, `process absence is unknown (${error.code}); no signal was sent`); }
 }
 // This is a fixed, read-only OS observation. The start time and full command
 // distinguish a still-finalizing owner from reuse of a historical PID.
 export function backgroundProcessIdentity(pid) {
   if (!alive(pid)) return null;
-  const result = spawnSync('/bin/ps', ['-p', String(pid), '-o', 'lstart=', '-o', 'command='], { encoding: 'utf8', shell: false, timeout: 3000, maxBuffer: 1024 * 1024, stdio: ['ignore', 'pipe', 'pipe'] });
-  if (result.status === 1 && !result.error && !result.signal && !alive(pid)) return null;
-  if (result.error || result.signal || result.status !== 0 || !result.stdout.trim()) return null;
-  return hash(result.stdout.trim());
+  return queryProcessIdentity(pid);
 }
 function closedProcess(pid, identity, label) {
   if (pid === null || pid === undefined) return;
@@ -135,9 +128,9 @@ export function inspectBackgroundOwnership({ root, stateDir, planId = path.basen
 /** Serialize publication with the same guard used by foreground lock changes. */
 export function publishBackgroundSession({ root, stateDir, planId }, publish) {
   root = fs.realpathSync(root); stateDir = safe(root, path.resolve(root, stateDir));
-  fs.mkdirSync(stateDir, { recursive: true, mode: 0o700 });
+  ensurePrivateDirectory(stateDir);
   const guard = safe(root, path.join(stateDir, 'lock-guard'));
-  try { fs.mkdirSync(guard, { mode: 0o700 }); }
+  try { ensurePrivateDirectory(guard, { recursive: false }); }
   catch (error) { if (error.code === 'EEXIST') require(false, 'another lock/admission operation is active'); throw error; }
   try {
     inspectBackgroundOwnership({ root, stateDir, planId });
@@ -146,7 +139,7 @@ export function publishBackgroundSession({ root, stateDir, planId }, publish) {
       const lock = read(root, lockFile);
       require(lock.hostname === os.hostname() && UUID.test(lock.token || '') && Number.isSafeInteger(lock.pid) && lock.pid > 1, 'runner lock ownership is malformed');
       require(!alive(lock.pid) && (!lock.worker_pid || !alive(lock.worker_pid)), 'runner lock is active; background publication is forbidden');
-      if (lock.worker_pid) { try { process.kill(-lock.worker_pid, 0); require(false, 'runner worker group is still active'); } catch (error) { if (error.code !== 'ESRCH') throw error; } }
+      if (lock.worker_pid) { require(!probeManagedGroupPresence(lock.worker_pid), 'runner worker group is still active'); }
     }
     return publish();
   } finally { fs.rmdirSync(guard); }

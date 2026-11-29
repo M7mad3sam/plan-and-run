@@ -2,7 +2,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import os from 'node:os';
 import { createHash, randomUUID } from 'node:crypto';
-import { spawn, execFileSync } from 'node:child_process';
+import { execFileSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { verifyUnattendedCleanup } from './unattended-cleanup.mjs';
 import { inspectBackgroundOwnership } from './background-ownership.mjs';
@@ -23,6 +23,8 @@ import { prepareRuntimeUpgrade, applyRuntimeUpgrade, verifyRuntimeUpgradeHistory
 import { resolveAcceptanceProfile, acceptanceForPackage, verifyAcceptancePolicySources } from './acceptance-policy.mjs';
 import { preflightAcceptanceCapabilities } from './acceptance-adapters.mjs';
 import { ensureAcceptance, acceptanceMappingPath, acceptanceReviewSchema, acceptanceReviewPrompt, validateAcceptanceReview, compactAcceptance, acceptanceArtifacts, verifyAcceptanceArtifacts, acceptanceProgressInputs } from './acceptance-lifecycle.mjs';
+import { ensurePrivateDirectory, enforcePrivateDirectoryPermissions, writeAtomicPrivateFile, writePrivateFileExclusive } from './platform-fs.mjs';
+import { isSupportedRuntimePlatform, isLockOwnerOrWorkerActive, isWorkerTreeActive, spawnManagedProcess } from './platform-process.mjs';
 
 const runtimeDirectory = path.dirname(fileURLToPath(import.meta.url));
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
@@ -133,19 +135,7 @@ function readJson(file) { return JSON.parse(fs.readFileSync(file, 'utf8')); }
 function sha(file) { return createHash('sha256').update(fs.readFileSync(file)).digest('hex'); }
 export function atomicJson(file, value, beforeReplace) {
   const bytes = JSON.stringify(value, null, 2) + '\n';
-  const temp = `${file}.${randomUUID()}.tmp`;
-  const fd = fs.openSync(temp, 'wx', 0o600);
-  try {
-    try { fs.writeFileSync(fd, bytes); fs.fsyncSync(fd); }
-    finally { fs.closeSync(fd); }
-    // Building/fsyncing the next checkpoint can take time. Recheck the old
-    // state immediately before replacement instead of trusting an earlier read.
-    beforeReplace?.();
-    fs.renameSync(temp, file);
-  } catch (error) {
-    try { fs.unlinkSync(temp); } catch (cleanup) { if (cleanup.code !== 'ENOENT') error.cleanup_error = cleanup.message; }
-    throw error;
-  }
+  writeAtomicPrivateFile(file, bytes, { beforeReplace, unlinkTempOnError: true });
   // Bind exactly the bytes this parent wrote. Re-reading the pathname here
   // could adopt an outside writer's mutation as the next expected checkpoint.
   return createHash('sha256').update(bytes).digest('hex');
@@ -163,10 +153,6 @@ function inside(root, relative) {
 }
 function git(root, ...args) { return execFileSync('git', ['-C', root, ...args], { encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] }).trim(); }
 function source(root) { return { head: git(root, 'rev-parse', 'HEAD'), branch: git(root, 'branch', '--show-current'), dirty: Boolean(git(root, 'status', '--porcelain')) }; }
-function alive(pid) {
-  if (!Number.isInteger(pid) || pid === 0) return false;
-  try { process.kill(pid, 0); return true; } catch (e) { return e.code !== 'ESRCH'; }
-}
 
 export function loadPlan(options) {
   const root = fs.realpathSync(options.repo);
@@ -203,7 +189,7 @@ export function loadPlan(options) {
 
 function withLockGuard(plan, action) {
   const guard = path.join(plan.stateDir, 'lock-guard');
-  try { fs.mkdirSync(guard, { mode: 0o700 }); }
+  try { ensurePrivateDirectory(guard, { recursive: false }); }
   catch (e) { if (e.code === 'EEXIST') throw new Error(`Another lock operation is active: ${guard}. If a hard crash left it behind, inspect processes before removing that empty directory.`); throw e; }
   try { return action(); } finally { fs.rmdirSync(guard); }
 }
@@ -214,15 +200,15 @@ function acquireLock(plan, ownSession) {
     if (fs.existsSync(file)) {
       const owner = readJson(file);
       if (owner.hostname !== os.hostname() || !Number.isInteger(owner.pid) || !owner.token) throw new Error(`Unrecognized lock; inspect ${file}`);
-      if (alive(owner.pid) || alive(owner.worker_pid) || (owner.worker_pid && alive(-owner.worker_pid))) throw new Error(`Another runner or its worker is still active (runner ${owner.pid}, worker ${owner.worker_pid || 'none'}).`);
+      if (isLockOwnerOrWorkerActive(owner)) throw new Error(`Another runner or its worker is still active (runner ${owner.pid}, worker ${owner.worker_pid || 'none'}).`);
       fs.unlinkSync(file);
     }
     const owner = { pid: process.pid, worker_pid: null, hostname: os.hostname(), token: randomUUID(), runtime_directory: snapshotRuntime().directory };
-    fs.writeFileSync(file, JSON.stringify(owner), { flag: 'wx', mode: 0o600 });
+    writePrivateFileExclusive(file, JSON.stringify(owner));
     return {
       file, token: owner.token,
       worker(pid) { owner.worker_pid = pid; atomicJson(file, owner); },
-      release() { if (owner.worker_pid && (alive(owner.worker_pid) || alive(-owner.worker_pid))) throw new Error('Owned worker cleanup remains unresolved; preserving runner lock.'); withLockGuard(plan, () => { if (readJson(file).token !== owner.token) throw new Error('Lock ownership changed.'); fs.unlinkSync(file); }); }
+      release() { if (isWorkerTreeActive(owner.worker_pid)) throw new Error('Owned worker cleanup remains unresolved; preserving runner lock.'); withLockGuard(plan, () => { if (readJson(file).token !== owner.token) throw new Error('Lock ownership changed.'); fs.unlinkSync(file); }); }
     };
   });
 }
@@ -332,14 +318,12 @@ async function runAttempt({ plan, options, step, entry, attemptId, lock, signal,
     if (event.type === 'turn.failed') turnFailed = true;
     if (event.type === 'error' || event.type === 'turn.failed') errors.push(event);
   };
-  let child, killTimer, timeout, code = 1, exitSignal, spawnError, protectionError;
-  const killGroup = sig => {
-    if (!child?.pid) return;
-    try { process.kill(-child.pid, sig); } catch (e) { if (e.code !== 'ESRCH') child.kill(sig); }
-  };
+  let managed, child, killTimer, timeout, code = 1, exitSignal, spawnError, protectionError;
+  const killGroup = sig => { managed?.signalTree(sig); };
   const stop = () => { killGroup('SIGTERM'); if (!killTimer) killTimer = setTimeout(() => killGroup('SIGKILL'), 5000); };
   try {
-    child = spawn(options.codexBin, args, { cwd: plan.root, env: { ...process.env, CODEX_PLAN_WORKER: '1', CODEX_PLAN_ROLE: role, ...(role === 'supervisor' ? { CODEX_RECOVERY_SUPERVISOR: '1' } : {}) }, detached: true, shell: false, stdio: ['pipe', 'pipe', 'pipe'] });
+    managed = spawnManagedProcess(options.codexBin, args, { cwd: plan.root, env: { ...process.env, CODEX_PLAN_WORKER: '1', CODEX_PLAN_ROLE: role, ...(role === 'supervisor' ? { CODEX_RECOVERY_SUPERVISOR: '1' } : {}) }, stdio: ['pipe', 'pipe', 'pipe'] });
+    child = managed.child;
     lock.worker(child.pid || null);
     signal.addEventListener('abort', stop, { once: true });
     if (signal.aborted) stop();
@@ -375,10 +359,8 @@ async function runAttempt({ plan, options, step, entry, attemptId, lock, signal,
     killGroup('SIGKILL');
     let cleanupError;
     try {
-      if (child?.pid) {
-        const deadline = Date.now() + 3000;
-        while (alive(-child.pid) && Date.now() < deadline) await new Promise(resolve => setTimeout(resolve, 25));
-        if (alive(-child.pid)) throw new Error('Owned worker process group survived cleanup; inspect retained runner lock.');
+      if (managed?.pid) {
+        if (!await managed.waitTreeAbsent(3000)) throw new Error('Owned worker process group survived cleanup; inspect retained runner lock.');
       }
       lock.worker(null);
     } catch (error) { cleanupError = error; }
@@ -485,11 +467,11 @@ function selection(plan, options) {
   if (!ids.includes(from) || !ids.includes(to) || ids.indexOf(from) > ids.indexOf(to)) throw new Error('Unknown or reversed package range.');
   return plan.manifest.steps.slice(ids.indexOf(from), ids.indexOf(to) + 1);
 }
-async function waitUntil(time, signal) {
-  while (!signal.aborted && Date.now() < time) {
+async function waitUntil(time, signal, now = () => Date.now()) {
+  while (!signal.aborted && now() < time) {
     await new Promise(resolve => {
       const done = () => { clearTimeout(timer); signal.removeEventListener('abort', done); resolve(); };
-      const timer = setTimeout(done, Math.min(30_000, time - Date.now()));
+      const timer = setTimeout(done, Math.min(30_000, time - now()));
       signal.addEventListener('abort', done, { once: true });
     });
   }
@@ -552,6 +534,9 @@ Return ONLY the separate ${role} JSON. It cannot mark the parent package complet
 
 async function execute(argv, lifecycle = {}) {
   const options = parseOptions(argv);
+  const now = lifecycle.clock?.now ?? (() => Date.now());
+  const waitForDeadline = lifecycle.clock?.waitUntil ?? ((time, signal) => waitUntil(time, signal, now));
+  const classify = result => classifyFailure({ ...result, now: now() });
   const output = value => console.log(publicProjection(value));
   if (options.help) { output(HELP); return 0; }
   if ((process.env.CODEX_PLAN_WORKER === '1' || process.env.CODEX_RECOVERY_SUPERVISOR === '1') && !['status', 'dry-run'].includes(options.command)) {
@@ -654,7 +639,7 @@ async function execute(argv, lifecycle = {}) {
       capabilityProbe: request => { const probe=preflightAcceptanceCapabilities({root:plan.root,...request}); if (probe?.passed===false || probe?.ready===false || probe?.blockers?.length) throw new Error(`Fixed capability preflight failed: ${(probe.blockers || []).join('; ')}`); return {...probe,ready:true}; },
       authProbe: () => probeLocalAuthentication({codexBin:options.codexBin,profile:options.profile,root:plan.root})});
     const version=process.versions.node.split('.').map(Number);
-    if (!['darwin','linux'].includes(process.platform) || version[0]<22 || version[0]===22 && version[1]<13) { result.errors.push({kind:'runtime',message:'Requires macOS/Linux and Node.js 22.13 or later.'}); result.ready=false; }
+    if (!isSupportedRuntimePlatform() || version[0]<22 || version[0]===22 && version[1]<13) { result.errors.push({kind:'runtime',message:'Requires macOS/Linux and Node.js 22.13 or later.'}); result.ready=false; }
     if (plan.fingerprint() !== plan.planHash || snapshotRuntime().hash !== runtime.hash) throw new Error('Plan/runtime changed during preflight.');
     if (plan.state.recovery?.dependency_hash && snapshotDependencies(plan.root).sha256 !== plan.state.recovery.dependency_hash) throw new Error('Installed dependency identity changed since migration.');
     if (plan.state.recovery?.recipe_config_hash && recipeConfiguration(plan.root) !== plan.state.recovery.recipe_config_hash) throw new Error('Reviewed npm recipe script configuration changed since migration.');
@@ -679,8 +664,8 @@ async function execute(argv, lifecycle = {}) {
   }
   if (options.command==='host-check' && (selected[0].manual)) { output(`Incomplete: stopped before package ${selected[0].id}, a manual approval boundary.`); return 2; }
   secureStatePath(plan.root, path.join(plan.stateDir, 'logs'));
-  fs.mkdirSync(path.join(plan.stateDir, 'logs'), { recursive: true, mode: 0o700 });
-  fs.chmodSync(plan.stateDir, 0o700);
+  ensurePrivateDirectory(path.join(plan.stateDir, 'logs'));
+  enforcePrivateDirectoryPermissions(plan.stateDir);
   const lock = acquireLock(plan, lifecycle.ownSession);
   lifecycle.acquired?.();
   const historicalCompleted = Object.entries(plan.state.steps).filter(([,entry])=>entry.status==='completed').map(([id])=>id);
@@ -803,13 +788,13 @@ async function execute(argv, lifecycle = {}) {
     if (failure.kind === 'rate-limit') {
       entry.rate_limit_count = (entry.rate_limit_count || 0) + 1;
       const delay = retryDelayMs({ attempt: entry.rate_limit_count, baseMs: options.retryDelaySeconds * 1000, maxMs: options.maxDelaySeconds * 1000, retryAfterMs: failure.retryAfterMs });
-      entry.retry_at = new Date(Date.now() + delay).toISOString();
+      entry.retry_at = new Date(now() + delay).toISOString();
       r.next_action = `retry-${actor}`; r.waiting_actor = actor; r.phase = 'waiting'; save();
       return !options.maxRateRetries || entry.rate_limit_count <= options.maxRateRetries;
     }
     r.transport_count++;
     r.next_action = `retry-${actor}`; r.waiting_actor = actor; r.phase = 'waiting';
-    entry.retry_at = new Date(Date.now() + transportRetryDelayMs({ attempt: r.transport_count, baseMs: options.retryDelaySeconds * 1000, maxMs: options.maxDelaySeconds * 1000, retryAfterMs: failure.retryAfterMs })).toISOString();
+    entry.retry_at = new Date(now() + transportRetryDelayMs({ attempt: r.transport_count, baseMs: options.retryDelaySeconds * 1000, maxMs: options.maxDelaySeconds * 1000, retryAfterMs: failure.retryAfterMs })).toISOString();
     save(); return r.transport_count <= options.maxTransportRetries;
   };
   const recoverPressure = (step, entry, failure, role, attemptId) => {
@@ -854,7 +839,7 @@ async function execute(argv, lifecycle = {}) {
       if (actor.retry_at || entry.retry_at) {
         const deadline = Math.max(...[actor.retry_at, entry.retry_at].filter(Boolean).map(Date.parse));
         if (!Number.isFinite(deadline)) throw new Error('Invalid saved acceptance reviewer retry deadline.');
-        await waitUntil(deadline, controller.signal);
+        await waitForDeadline(deadline, controller.signal);
         // An interrupted wait must retain the provider's minimum retry time.
         if (controller.signal.aborted) throw Object.assign(new Error('Acceptance review interrupted'), { code: 'ACCEPTANCE_EXTERNAL' });
         delete actor.retry_at; delete entry.retry_at; save();
@@ -875,7 +860,7 @@ async function execute(argv, lifecycle = {}) {
       const permanent = permanentProviderFailure(result);
       if (permanent) throw Object.assign(new Error(`Acceptance reviewer ${permanent.kind}: ${permanent.message}`), { code: 'ACCEPTANCE_EXTERNAL' });
       if (result.code !== 0 || !result.turnCompleted || result.turnFailed || result.timedOut) {
-        const failure = result.timedOut ? { kind: 'transport', message: 'Acceptance reviewer timeout' } : classifyFailure(result);
+        const failure = result.timedOut ? { kind: 'transport', message: 'Acceptance reviewer timeout' } : classify(result);
         if (['rate-limit', 'transport'].includes(failure.kind) && options.recovery) {
           const used = failure.kind === 'rate-limit' ? entry.rate_limit_count = (entry.rate_limit_count || 0) + 1 : ++r.transport_count;
           const limit = failure.kind === 'rate-limit' ? options.maxRateRetries : options.maxTransportRetries;
@@ -883,7 +868,7 @@ async function execute(argv, lifecycle = {}) {
           // Save the final failure's cooldown even when its finite budget is
           // exhausted. Explicit budget increases must still honor Retry-After.
           const delay = failure.kind === 'transport' ? transportRetryDelayMs : retryDelayMs;
-          actor.retry_at = new Date(Date.now() + delay({ attempt: used, baseMs: options.retryDelaySeconds * 1000, maxMs: options.maxDelaySeconds * 1000, retryAfterMs: failure.retryAfterMs })).toISOString(); preserveReviewerCooldown(entry); save();
+          actor.retry_at = new Date(now() + delay({ attempt: used, baseMs: options.retryDelaySeconds * 1000, maxMs: options.maxDelaySeconds * 1000, retryAfterMs: failure.retryAfterMs })).toISOString(); preserveReviewerCooldown(entry); save();
           if (!(failure.kind === 'rate-limit' && limit === 0) && used > limit) throw Object.assign(new Error(`Acceptance reviewer ${failure.kind} retry budget exhausted`), { code: 'ACCEPTANCE_PROVIDER_BUDGET' });
           continue;
         }
@@ -1023,7 +1008,7 @@ async function execute(argv, lifecycle = {}) {
         if (entry.retry_at) {
           const deadline = Date.parse(entry.retry_at);
           if (!Number.isFinite(deadline)) throw new Error('Invalid saved retry deadline.');
-          if (deadline > Date.now()) { log(`Package ${step.id}: waiting until ${entry.retry_at}; Ctrl+C saves this wait.`); await waitUntil(deadline, controller.signal); }
+          if (deadline > now()) { log(`Package ${step.id}: waiting until ${entry.retry_at}; Ctrl+C saves this wait.`); await waitForDeadline(deadline, controller.signal); }
         }
         if (controller.signal.aborted) { entry.status = 'interrupted'; save(); return interruptedCode; }
         if (r.phase === 'waiting') r.phase = r.waiting_actor || (r.next_action === 'retry-supervisor' ? 'supervisor' : 'worker');
@@ -1120,7 +1105,7 @@ async function execute(argv, lifecycle = {}) {
             return attention(step, entry, `Provider ${permanent.kind} requires operator action: ${permanent.message}`, 1);
           }
           if (result.code !== 0 || result.turnFailed || !result.turnCompleted || result.timedOut) {
-            let failure = result.timedOut ? { kind: 'transport', message: 'Recovery supervisor exceeded timeout', retryAfterMs: null } : classifyFailure(result);
+            let failure = result.timedOut ? { kind: 'transport', message: 'Recovery supervisor exceeded timeout', retryAfterMs: null } : classify(result);
             if (classifyTokenPressure(failure).explicit) failure = { ...failure, kind: 'rate-limit' };
             fail(step, entry, result, failure.kind, `Recovery supervisor: ${failure.message}`);
             if (['rate-limit', 'transport'].includes(failure.kind)) {
@@ -1219,7 +1204,7 @@ async function execute(argv, lifecycle = {}) {
             return attention(step, entry, `Provider ${permanent.kind} requires operator action: ${permanent.message}`, 1);
           }
           if (result.code !== 0 || result.turnFailed || !result.turnCompleted || result.timedOut) {
-            let failure = result.timedOut ? { kind: 'transport', message: `${role} exceeded timeout`, retryAfterMs: null } : classifyFailure(result);
+            let failure = result.timedOut ? { kind: 'transport', message: `${role} exceeded timeout`, retryAfterMs: null } : classify(result);
             if (classifyTokenPressure(failure).explicit) failure = { ...failure, kind: 'rate-limit' };
             fail(step, entry, result, failure.kind, `${role}: ${failure.message}`);
             if (['rate-limit', 'transport'].includes(failure.kind)) {
@@ -1323,7 +1308,7 @@ async function execute(argv, lifecycle = {}) {
         else {
           let final;
           try { final = readJson(result.resultFile); } catch { /* Incomplete output cannot complete a package. */ }
-          let classified = result.code !== 0 || result.turnFailed || result.errors.length ? classifyFailure(result) : null;
+          let classified = result.code !== 0 || result.turnFailed || result.errors.length ? classify(result) : null;
           if (classifyTokenPressure(classified).explicit) classified = { ...classified, kind: 'rate-limit' };
           if (result.code === 0 && result.turnCompleted && !result.turnFailed) {
             try { validateWorkerResult(final, { step, attemptId, acceptanceProfile: plan.acceptanceProfile }); clearProtocolFeedback(r, role); }

@@ -1,12 +1,13 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { createHash, randomUUID } from 'node:crypto';
-import { spawn, spawnSync } from 'node:child_process';
+import { spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { snapshotSource, snapshotDependencies, isolatedEnvironment, statePath, fileHash } from './host-validation.mjs';
 import { writeHostJournal } from './automatic-host-validation.mjs';
 import { preflightAcceptancePostgres, reconcileAcceptancePostgres, legacyPostgresPreset } from './acceptance-postgres.mjs';
 import { capturePythonPrerequisite, pythonAcceptanceEnvironment } from './python-dependencies.mjs';
+import { probeProcessPresence, probeManagedGroupAbsent, reapManagedGroup, signalManagedGroup, spawnManagedProcess } from './platform-process.mjs';
 
 export const ACCEPTANCE_CAPABILITIES = Object.freeze(['npm-checks', 'production-build', 'synthetic-postgres', 'loopback-browser']);
 const HELPER = fileURLToPath(new URL('./acceptance-helper.mjs', import.meta.url));
@@ -156,36 +157,17 @@ function journalRead(root,journalFile) {
   return {journal,journalFile};
 }
 async function acceptanceGroupExists(pid,deadline=Date.now()+1000){
-  // Darwin may report EPERM for a group containing only terminating zombies.
-  // Probe only: ESRCH is the sole proof of absence. Never signal an EPERM group.
-  while(true){
-    try{process.kill(-pid,0);return true;}
-    catch(error){if(error.code==='ESRCH')return false;if(error.code!=='EPERM'||Date.now()>=deadline)throw error;}
-    await sleep(25);
-  }
+  return probeManagedGroupAbsent(pid,{deadline,pollMs:25});
 }
 export async function reapOwnedAcceptanceGroup(pid){
   require(Number.isInteger(pid)&&pid>1,'owned process group identity invalid');
-  if(!await acceptanceGroupExists(pid))return;
-  try{process.kill(-pid,'SIGKILL');}
-  catch(error){
-    if(error.code==='ESRCH')return;
-    // The group may have exited between its read-only probe and the signal.
-    // A persistent permission error is not cleanup and must remain a refusal.
-    if(error.code==='EPERM'&&!await acceptanceGroupExists(pid))return;
-    throw error;
-  }
-  const deadline=Date.now()+1000;
-  while(await acceptanceGroupExists(pid,deadline)){
-    if(Date.now()>=deadline)throw new Error('Owned acceptance process group remains; inspect before retry');
-    await sleep(25);
-  }
+  return reapManagedGroup(pid,{timeoutMs:1000,pollMs:25,retryAfterEperm:false,survivedMessage:'Owned acceptance process group remains; inspect before retry'});
 }
 async function stopOwned(journal,journalFile){
   if(!journal.process)return;
   const proc=journal.process;
   require(proc.helper===HELPER&&proc.pid===proc.pgid&&Number.isInteger(proc.pid)&&proc.pid>1&&proc.id===journal.id,'process identity invalid');
-  let exists=true;try{process.kill(proc.pid,0);}catch(e){if(e.code==='ESRCH')exists=false;else throw e;}
+  const exists=probeProcessPresence(proc.pid);
   if(exists){
     const challenge=randomUUID();writeHostJournal(journalFile+'.control-request.json',{id:journal.id,challenge});
     let verified=false;
@@ -194,7 +176,7 @@ async function stopOwned(journal,journalFile){
       await sleep(25);
     }
     require(verified,'process did not answer ownership challenge; inspect before retry');
-    try{process.kill(-proc.pgid,'SIGTERM');}catch(e){if(e.code!=='ESRCH')throw e;}
+    signalManagedGroup(proc.pgid,'SIGTERM');
     await sleep(100);await reapOwnedAcceptanceGroup(proc.pgid);return;
   }
   require(!await acceptanceGroupExists(proc.pgid),'orphan acceptance group has no verifiable leader; inspect before retry');
@@ -246,9 +228,9 @@ export async function runAcceptanceGate({root,packageId,planHash,gate,mapping,ou
   journal.data={inode:dataStat.ino,device:dataStat.dev,id};
   writeHostJournal(journalFile,journal);
   const fd=fs.openSync(path.join(outputDir,`acceptance-${id}-helper.log`),'wx',0o600);
-  const child=spawn(process.execPath,[HELPER,journalFile,id],{cwd:root,env:acceptanceEnvironment('<helper>',journal.context.python),detached:true,shell:false,stdio:['ignore',fd,fd,'ipc']});fs.closeSync(fd);
+  const managed=spawnManagedProcess(process.execPath,[HELPER,journalFile,id],{cwd:root,env:acceptanceEnvironment('<helper>',journal.context.python),stdio:['ignore',fd,fd,'ipc']});const child=managed.child;fs.closeSync(fd);
   let cancelled=false,forceTimer;
-  const abort=()=>{cancelled=true;if(child.pid){try{process.kill(-child.pid,'SIGTERM');}catch(e){if(e.code!=='ESRCH')throw e;}forceTimer=setTimeout(()=>{try{process.kill(-child.pid,'SIGKILL');}catch{}},250);}};
+  const abort=()=>{cancelled=true;if(child.pid){signalManagedGroup(child.pid,'SIGTERM');forceTimer=setTimeout(()=>{try{signalManagedGroup(child.pid,'SIGKILL');}catch{}},250);}};
   const timer=setTimeout(abort,timeoutMs);signal?.addEventListener('abort',abort,{once:true});
   const ended=new Promise(resolve=>{child.once('error',error=>resolve({error}));child.once('close',(code,sig)=>resolve({code,signal:sig}));});
   child.once('spawn',()=>{journal.process={pid:child.pid,pgid:child.pid,helper:HELPER,id};journal.phase='running';writeHostJournal(journalFile,journal);Promise.resolve(onJournal({journalFile,...journal})).then(()=>{if(!cancelled&&child.connected)child.send({start:true});}).catch(abort);});

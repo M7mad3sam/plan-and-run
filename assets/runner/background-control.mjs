@@ -6,6 +6,8 @@ import { fileURLToPath, pathToFileURL } from 'node:url';
 import { redact } from './failure-report.mjs';
 import { startOwnedWake } from './owned-wake.mjs';
 import { backgroundProcessIdentity, publishBackgroundSession } from './background-ownership.mjs';
+import { assertNoSymlinkComponents, ensurePrivateDirectory, openPrivateFileForWrite, readPrivateRegularBytes, writeAtomicPrivateFile, writePrivateFileExclusive } from './platform-fs.mjs';
+import { probeProcessPresence } from './platform-process.mjs';
 
 const ownDirectory = path.dirname(fileURLToPath(import.meta.url));
 const uuid = /^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/;
@@ -17,13 +19,7 @@ const terminal = new Set(['completed', 'incomplete', 'interrupted', 'failed', 'b
 function contained(root, file) {
   file = path.resolve(file);
   if (!file.startsWith(root + path.sep)) throw new Error('Background path escapes repository.');
-  let next = root;
-  for (const part of path.relative(root, file).split(path.sep)) {
-    next = path.join(next, part);
-    const item = fs.lstatSync(next, { throwIfNoEntry: false });
-    if (item?.isSymbolicLink()) throw new Error('Background paths may not contain symlinks.');
-  }
-  return file;
+  return assertNoSymlinkComponents(root, file, { onSymlink: () => { throw new Error('Background paths may not contain symlinks.'); } });
 }
 function regular(file) {
   const stat = fs.lstatSync(file);
@@ -31,14 +27,7 @@ function regular(file) {
   return file;
 }
 function privateBytes(file) {
-  const fd = fs.openSync(file, fs.constants.O_RDONLY | fs.constants.O_NOFOLLOW);
-  try {
-    const stat = fs.fstatSync(fd);
-    // A concurrent atomic rename can unlink this already opened inode. Its
-    // complete snapshot stays valid; hard links and non-files never do.
-    if (!stat.isFile() || stat.nlink > 1) throw new Error('Background artifacts must be private regular files, not links.');
-    return fs.readFileSync(fd);
-  } finally { fs.closeSync(fd); }
+  return readPrivateRegularBytes(file, { errorMessage: 'Background artifacts must be private regular files, not links.' });
 }
 function atomic(file, value) {
   const marker = path.sep + '.codex-plan-runner' + path.sep;
@@ -46,17 +35,12 @@ function atomic(file, value) {
   if (offset < 1) throw new Error('Background writes require an owned runner state path.');
   contained(file.slice(0, offset), file);
   if (fs.existsSync(file)) regular(file);
-  const temporary = file + '.' + randomUUID() + '.tmp';
-  const fd = fs.openSync(temporary, 'wx', 0o600);
-  try { fs.writeFileSync(fd, typeof value === 'string' ? value : JSON.stringify(value, null, 2) + '\n'); fs.fsyncSync(fd); }
-  finally { fs.closeSync(fd); }
-  fs.renameSync(temporary, file);
+  writeAtomicPrivateFile(file, typeof value === 'string' ? value : JSON.stringify(value, null, 2) + '\n', { unlinkTempOnError: false });
 }
 function read(file) { return JSON.parse(privateBytes(file).toString('utf8')); }
 function exists(pid) {
   if (!Number.isSafeInteger(pid) || pid < 1) return false;
-  try { process.kill(pid, 0); return true; }
-  catch (error) { if (error.code === 'ESRCH') return false; throw error; }
+  return probeProcessPresence(pid);
 }
 function paths(sessionFile) {
   sessionFile = path.resolve(sessionFile);
@@ -163,10 +147,10 @@ export async function launchBackground({ root, stateDir, moduleFile, args = {}, 
   const session = { schema_version: 1, id, owner, root, identity, module_file: moduleFile, module_sha256: digest(moduleFile),
     args, phase: 'starting', pid: null, created_at: new Date().toISOString() };
   publishBackgroundSession({ root, stateDir, planId: identity.plan_id }, () => {
-    fs.mkdirSync(directory, { recursive: true, mode: 0o700 });
+    ensurePrivateDirectory(directory);
     atomic(sessionFile, session);
   });
-  const output = fs.openSync(path.join(directory, 'raw.log'), 'wx', 0o600);
+  const output = openPrivateFileForWrite(path.join(directory, 'raw.log'));
   const child = spawn(process.execPath, [path.join(ownDirectory, 'background-child.mjs'), sessionFile],
     { cwd: root, env: process.env, detached: true, stdio: ['ignore', output, output] });
   fs.closeSync(output);
@@ -258,7 +242,7 @@ export async function runBackgroundChild(sessionFile) {
   const p = paths(sessionFile), s = p.session;
   if (s.phase !== 'starting' || s.pid !== null || fs.existsSync(p.result)) throw new Error('Background session already claimed.');
   const claim = contained(s.root, path.join(p.directory, 'claim.json'));
-  fs.writeFileSync(claim, JSON.stringify({ id: s.id, owner: s.owner, pid: process.pid }), { flag: 'wx', mode: 0o600 });
+  writePrivateFileExclusive(claim, JSON.stringify({ id: s.id, owner: s.owner, pid: process.pid }));
   const controller = new AbortController();
   let requestId, ready = false, stopped = false, controlError, wake, wakeError, wakeStartupCleanup = true;
   s.pid = process.pid; s.process_identity = backgroundProcessIdentity(process.pid); s.phase = 'starting'; atomic(p.file, s);
