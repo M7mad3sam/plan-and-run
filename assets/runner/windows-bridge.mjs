@@ -108,15 +108,15 @@ function dispatchNext() {
 }
 
 function startHost() {
+  let stderrTail = '';
   let startupTimer = setTimeout(() => {
     if (!ready) {
       try { ps?.kill(); } catch {}
-      failAll('HELPER_STARTUP_TIMEOUT', 'Windows native utility helper timed out during startup.');
+      failAll('HELPER_STARTUP_TIMEOUT', 'Windows native utility helper timed out during startup.' + (stderrTail.trim() ? ' Stderr: ' + stderrTail.trim() : ''));
     }
   }, startupTimeoutMs);
 
-  let stderrTail = '';
-  ps = spawn(psPath, ['-NoProfile', '-NonInteractive', '-EncodedCommand', encodedBootstrap], {
+  ps = spawn(psPath, ['-NoProfile', '-NonInteractive', '-InputFormat', 'None', '-OutputFormat', 'Text', '-EncodedCommand', encodedBootstrap], {
     stdio: ['pipe', 'pipe', 'pipe'],
     shell: false,
     windowsHide: true,
@@ -201,7 +201,7 @@ function ensureSyncBridge() {
       psPath,
       encodedBootstrap,
       csFile: NATIVE_UTILS_CS,
-      startupTimeoutMs: 20000,
+      startupTimeoutMs: 45000,
     },
   });
   worker.unref();
@@ -216,7 +216,7 @@ export function resetWindowsBridgeForTesting() {
   }
 }
 
-export function callWindowsUtilitySync(request, { timeoutMs = 25000 } = {}) {
+export function callWindowsUtilitySync(request, { timeoutMs = 50000 } = {}) {
   const bridge = ensureSyncBridge();
   Atomics.store(bridge.ctrl, 0, 0);
   Atomics.store(bridge.ctrl, 1, 0);
@@ -278,7 +278,7 @@ export function preflightWindowsCapabilities({ probeRoot } = {}) {
     op: 'preflight_probe',
     node_exe: process.execPath,
     probe_root: probeRoot || null,
-  }, { timeoutMs: 25000 });
+  }, { timeoutMs: 50000 });
   if (!result.ok) {
     return {
       ok: false,
@@ -304,7 +304,7 @@ export function spawnWindowsManagedProcess(command, args = [], {
   cwd = process.cwd(),
   env = process.env,
   stdio = ['pipe', 'pipe', 'pipe'],
-  startupTimeoutMs = 20000,
+  startupTimeoutMs = 45000,
   resumeTimeoutMs = 30000,
   autoResume = false,
 } = {}) {
@@ -318,7 +318,7 @@ export function spawnWindowsManagedProcess(command, args = [], {
     );
   }
 
-  const host = childProcess.spawn(psPath, ['-NoProfile', '-NonInteractive', '-EncodedCommand', encodedBootstrap], {
+  const host = childProcess.spawn(psPath, ['-NoProfile', '-NonInteractive', '-InputFormat', 'None', '-OutputFormat', 'Text', '-EncodedCommand', encodedBootstrap], {
     cwd: os.tmpdir(),
     env: process.env,
     shell: false,
@@ -410,7 +410,7 @@ export function spawnWindowsManagedProcess(command, args = [], {
 
   const startupTimer = setTimeout(() => {
     if (!contained) {
-      failStartup('JOB_HOST_STARTUP_TIMEOUT', `Windows Job Object host did not confirm containment within ${startupTimeoutMs}ms.`);
+      failStartup('JOB_HOST_STARTUP_TIMEOUT', `Windows Job Object host did not confirm containment within ${startupTimeoutMs}ms.${hostStderr.trim() ? ' Stderr: ' + hostStderr.trim() : ''}`);
     }
   }, startupTimeoutMs);
 

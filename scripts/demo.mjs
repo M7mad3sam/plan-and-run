@@ -74,7 +74,7 @@ function main() {
   const authHome = path.join(container, 'empty-codex-config');
   // Keep credentials and custom auth helpers out of this fake-worker fixture.
   const winEnv = process.platform === 'win32'
-    ? Object.fromEntries(['SystemRoot', 'WINDIR', 'COMSPEC', 'PATHEXT', 'TEMP', 'TMP', 'USERPROFILE', 'LOCALAPPDATA', 'APPDATA', 'OS']
+    ? Object.fromEntries(['SystemRoot', 'WINDIR', 'COMSPEC', 'PATHEXT', 'TEMP', 'TMP', 'USERPROFILE', 'LOCALAPPDATA', 'APPDATA', 'OS', 'ProgramFiles', 'ProgramFiles(x86)', 'CommonProgramFiles', 'ProgramData', 'HOMEDRIVE', 'HOMEPATH', 'PROCESSOR_ARCHITECTURE', 'NUMBER_OF_PROCESSORS']
         .filter(k => process.env[k] !== undefined).map(k => [k, process.env[k]]))
     : {};
   const nullDevice = process.platform === 'win32' ? 'NUL' : '/dev/null';
