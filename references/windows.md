@@ -1,8 +1,19 @@
-# Windows through WSL2
+# Windows support (Native Phase 1 & WSL2)
 
-Plan and Run supports Windows by running its Linux runtime inside **WSL2**. Keep Node.js, Git, Codex CLI, authentication, the skill and the project in the same Linux distribution. You can use the WSL terminal directly or the PowerShell launcher below.
+## Native Windows foreground execution (Phase 1)
 
-Native Windows Node.js execution is not supported in this release. Worker ownership and cleanup currently use POSIX process groups, Unix signals and `/bin/ps`. Windows needs a separate process-tree implementation; removing the OS check would leave cancellation and cleanup unreliable.
+Native Windows Node.js execution (Node.js 22.13+, Git for Windows, authenticated Codex CLI, built-in Windows PowerShell 5.1 in `FullLanguage` mode) supports foreground legacy-mode workflows (`preflight`, `dry-run`, `start`, `resume`, `status`, `host-check`, `runtime-prepare`, `runtime-apply`) and `npm run demo` with zero npm dependencies:
+
+- **Process containment:** Workers and automatic host-check helpers are launched suspended inside owned Win32 Job Objects (`CreateProcessW` with `PROC_THREAD_ATTRIBUTE_JOB_LIST` + `CREATE_SUSPENDED` + `PROC_THREAD_ATTRIBUTE_HANDLE_LIST`, `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`, no breakaway). Containment and birth identity are verified and persisted before resuming execution, and failures fail closed without falling back to `taskkill` or unmanaged execution.
+- **Filesystem protections:** Private runner state directories and files apply protected, non-inheriting owner-only NTFS DACLs at creation time, reject reparse points (symlinks, NTFS junctions, mount points), and validate opened handles (`nlink === 1`, canonical path, owner SID, protected DACL). This hardens against cross-user access and accidental link traversal; it does not claim complete TOCTOU immunity or security isolation against a same-user malicious process.
+- **Preflight checks:** `preflight` verifies PowerShell 5.1 `FullLanguage` mode, `Add-Type` / Win32 APIs, Job Object containment (including nested Job Objects), and creation-time NTFS ACL support, explicitly reporting AppLocker, WDAC, or Constrained Language Mode restrictions without bypassing security policy.
+- **Phase 1 boundaries:** Unattended background commands (`launch`, `logs`, `stop`), Windows sleep inhibition, and strict acceptance adapters (`npm-checks`, `production-build`, `synthetic-postgres`, `loopback-browser`) are explicitly rejected on native Windows until subsequent phases; use WSL2 below if you need those features today.
+
+---
+
+## Windows through WSL2
+
+Plan and Run also supports Windows by running its Linux runtime inside **WSL2**. Keep Node.js, Git, Codex CLI, authentication, the skill and the project in the same Linux distribution. You can use the WSL terminal directly or the PowerShell launcher below.
 
 ## Set up the Linux environment
 

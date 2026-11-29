@@ -23,8 +23,8 @@ import { prepareRuntimeUpgrade, applyRuntimeUpgrade, verifyRuntimeUpgradeHistory
 import { resolveAcceptanceProfile, acceptanceForPackage, verifyAcceptancePolicySources } from './acceptance-policy.mjs';
 import { preflightAcceptanceCapabilities } from './acceptance-adapters.mjs';
 import { ensureAcceptance, acceptanceMappingPath, acceptanceReviewSchema, acceptanceReviewPrompt, validateAcceptanceReview, compactAcceptance, acceptanceArtifacts, verifyAcceptanceArtifacts, acceptanceProgressInputs } from './acceptance-lifecycle.mjs';
-import { ensurePrivateDirectory, enforcePrivateDirectoryPermissions, writeAtomicPrivateFile, writePrivateFileExclusive } from './platform-fs.mjs';
-import { isSupportedRuntimePlatform, isLockOwnerOrWorkerActive, isWorkerTreeActive, spawnManagedProcess } from './platform-process.mjs';
+import { canonicalPath, ensurePrivateDirectory, enforcePrivateDirectoryPermissions, openPrivateFileForWrite, writeAtomicPrivateFile, writePrivateFileExclusive } from './platform-fs.mjs';
+import { isSupportedRuntimePlatform, isWindowsCommandUnsupported, preflightPlatformCapabilities, isLockOwnerOrWorkerActive, isWorkerTreeActive, queryProcessIdentity, spawnManagedProcess } from './platform-process.mjs';
 
 const runtimeDirectory = path.dirname(fileURLToPath(import.meta.url));
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
@@ -147,7 +147,7 @@ function inside(root, relative) {
   // Check the nearest existing ancestor as well, so symlink parents cannot escape.
   let ancestor = file;
   while (!fs.existsSync(ancestor)) ancestor = path.dirname(ancestor);
-  const real = fs.realpathSync(ancestor);
+  const real = canonicalPath(ancestor);
   if (real !== root && !real.startsWith(root + path.sep)) throw new Error(`Symlink escapes repository: ${relative}`);
   return file;
 }
@@ -155,8 +155,8 @@ function git(root, ...args) { return execFileSync('git', ['-C', root, ...args], 
 function source(root) { return { head: git(root, 'rev-parse', 'HEAD'), branch: git(root, 'branch', '--show-current'), dirty: Boolean(git(root, 'status', '--porcelain')) }; }
 
 export function loadPlan(options) {
-  const root = fs.realpathSync(options.repo);
-  if (fs.realpathSync(git(root, 'rev-parse', '--show-toplevel')) !== root) throw new Error('--repo must be the Git working-tree root.');
+  const root = canonicalPath(options.repo);
+  if (canonicalPath(git(root, 'rev-parse', '--show-toplevel')) !== root) throw new Error('--repo must be the Git working-tree root.');
   const manifestFile = inside(root, options.manifest);
   const manifest = readJson(manifestFile);
   if (manifest.schema_version !== 1 || !/^[a-z0-9-]+$/.test(manifest.plan_id) || !Array.isArray(manifest.steps) || !manifest.steps.length) throw new Error('Invalid plan manifest.');
@@ -203,12 +203,18 @@ function acquireLock(plan, ownSession) {
       if (isLockOwnerOrWorkerActive(owner)) throw new Error(`Another runner or its worker is still active (runner ${owner.pid}, worker ${owner.worker_pid || 'none'}).`);
       fs.unlinkSync(file);
     }
-    const owner = { pid: process.pid, worker_pid: null, hostname: os.hostname(), token: randomUUID(), runtime_directory: snapshotRuntime().directory };
+    const selfIdentity = process.platform === 'win32' ? queryProcessIdentity(process.pid) : null;
+    if (process.platform === 'win32' && !selfIdentity) throw new Error('Could not establish current runner process birth identity; refusing to acquire lock.');
+    const owner = { pid: process.pid, ...(selfIdentity ? { process_identity: selfIdentity } : {}), worker_pid: null, ...(selfIdentity ? { worker_process_identity: null } : {}), hostname: os.hostname(), token: randomUUID(), runtime_directory: snapshotRuntime().directory };
     writePrivateFileExclusive(file, JSON.stringify(owner));
     return {
       file, token: owner.token,
-      worker(pid) { owner.worker_pid = pid; atomicJson(file, owner); },
-      release() { if (isWorkerTreeActive(owner.worker_pid)) throw new Error('Owned worker cleanup remains unresolved; preserving runner lock.'); withLockGuard(plan, () => { if (readJson(file).token !== owner.token) throw new Error('Lock ownership changed.'); fs.unlinkSync(file); }); }
+      worker(pid, workerIdentity = null) {
+        owner.worker_pid = pid;
+        if (process.platform === 'win32' || workerIdentity) owner.worker_process_identity = pid ? workerIdentity : null;
+        atomicJson(file, owner);
+      },
+      release() { if (isWorkerTreeActive(owner.worker_pid, owner.worker_process_identity)) throw new Error('Owned worker cleanup remains unresolved; preserving runner lock.'); withLockGuard(plan, () => { if (readJson(file).token !== owner.token) throw new Error('Lock ownership changed.'); fs.unlinkSync(file); }); }
     };
   });
 }
@@ -294,8 +300,8 @@ async function runAttempt({ plan, options, step, entry, attemptId, lock, signal,
   const resultFile = `${prefix}-result.json`, jsonlFile = `${prefix}.jsonl`, stderrFile = `${prefix}-stderr.log`;
   const schemaFile = path.join(plan.stateDir, role === 'acceptance-reviewer' ? 'acceptance-review-schema.json' : role === 'supervisor' ? 'recovery-result-schema.json' : ['planner', 'subtask'].includes(role) ? `${role}-result-schema.json` : 'result-schema.json');
   const args = codexArgs(options, { root: plan.root, schemaFile, resultFile, threadId: entry.thread_id, role });
-  const outFd = fs.openSync(jsonlFile, 'wx', 0o600), errFd = fs.openSync(stderrFile, 'wx', 0o600);
-  fs.writeFileSync(resultFile, '', { flag: 'wx', mode: 0o600 });
+  const outFd = openPrivateFileForWrite(jsonlFile), errFd = openPrivateFileForWrite(stderrFile);
+  writePrivateFileExclusive(resultFile, '');
   entry.last_attempt = { role, attempt_id: attemptId, result_file: resultFile, log_file: jsonlFile, started_at: new Date().toISOString() };
   if (['worker', 'finalizer'].includes(role) && plan.state.steps[step.id]?.recovery?.acceptance_request) {
     entry.last_attempt.parent_acceptance_source_sha256 = plan.state.steps[step.id].acceptance?.accepted_source_sha256 || null;
@@ -322,12 +328,8 @@ async function runAttempt({ plan, options, step, entry, attemptId, lock, signal,
   const killGroup = sig => { managed?.signalTree(sig); };
   const stop = () => { killGroup('SIGTERM'); if (!killTimer) killTimer = setTimeout(() => killGroup('SIGKILL'), 5000); };
   try {
-    managed = spawnManagedProcess(options.codexBin, args, { cwd: plan.root, env: { ...process.env, CODEX_PLAN_WORKER: '1', CODEX_PLAN_ROLE: role, ...(role === 'supervisor' ? { CODEX_RECOVERY_SUPERVISOR: '1' } : {}) }, stdio: ['pipe', 'pipe', 'pipe'] });
+    managed = spawnManagedProcess(options.codexBin, args, { cwd: plan.root, env: { ...process.env, CODEX_PLAN_WORKER: '1', CODEX_PLAN_ROLE: role, ...(role === 'supervisor' ? { CODEX_RECOVERY_SUPERVISOR: '1' } : {}) }, stdio: ['pipe', 'pipe', 'pipe'], resolve: true });
     child = managed.child;
-    lock.worker(child.pid || null);
-    signal.addEventListener('abort', stop, { once: true });
-    if (signal.aborted) stop();
-    if (options.timeoutMinutes) timeout = setTimeout(() => { timedOut = true; stop(); }, options.timeoutMinutes * 60000);
     child.stdout.setEncoding('utf8'); child.stderr.setEncoding('utf8');
     child.stdout.on('data', chunk => {
       fs.writeSync(outFd, chunk); progress.push(chunk);
@@ -348,6 +350,25 @@ async function runAttempt({ plan, options, step, entry, attemptId, lock, signal,
       child.on('exit', () => killGroup('SIGKILL'));
       child.on('close', (exitCode, signalName) => { exitSignal = signalName; resolve(exitCode ?? 1); });
     });
+    if (process.platform === 'win32') {
+      const contained = await managed.contained;
+      try {
+        lock.worker(contained.pid || null, contained.processIdentity || null);
+      } catch (lockError) {
+        managed.abortBeforeResume();
+        throw lockError;
+      }
+      if (signal.aborted) {
+        managed.abortBeforeResume();
+        throw new Error('Worker launch aborted before resume.');
+      }
+      managed.resume();
+    } else {
+      lock.worker(child.pid || null);
+    }
+    signal.addEventListener('abort', stop, { once: true });
+    if (signal.aborted) stop();
+    if (options.timeoutMinutes) timeout = setTimeout(() => { timedOut = true; stop(); }, options.timeoutMinutes * 60000);
     const packageEntry = plan.state.steps[step.id] || entry;
     child.stdin.end((prompt || makePrompt(plan, step, entry, attemptId)) + `\nParent acceptance evidence: ${compactAcceptance(packageEntry)}\n` + protocolCorrectionPrompt(packageEntry.recovery || {}, role));
     code = await closed;
@@ -362,7 +383,7 @@ async function runAttempt({ plan, options, step, entry, attemptId, lock, signal,
       if (managed?.pid) {
         if (!await managed.waitTreeAbsent(3000)) throw new Error('Owned worker process group survived cleanup; inspect retained runner lock.');
       }
-      lock.worker(null);
+      lock.worker(null, null);
     } catch (error) { cleanupError = error; }
     finally { fs.closeSync(outFd); fs.closeSync(errFd); progress.stop(code); }
     if (cleanupError) throw cleanupError;
@@ -539,6 +560,9 @@ async function execute(argv, lifecycle = {}) {
   const classify = result => classifyFailure({ ...result, now: now() });
   const output = value => console.log(publicProjection(value));
   if (options.help) { output(HELP); return 0; }
+  if (isWindowsCommandUnsupported(options.command)) {
+    throw new Error(`Command '${options.command}' (unattended background execution) is not yet enabled on native Windows in Phase 1; use foreground preflight, start, resume, status, or dry-run.`);
+  }
   if ((process.env.CODEX_PLAN_WORKER === '1' || process.env.CODEX_RECOVERY_SUPERVISOR === '1') && !['status', 'dry-run'].includes(options.command)) {
     throw new Error('Worker recursion denied: bounded workers and recovery supervisors may inspect status/dry-run only; runner execution, host recipes and runtime reconciliation belong to the parent operator.');
   }
@@ -639,7 +663,9 @@ async function execute(argv, lifecycle = {}) {
       capabilityProbe: request => { const probe=preflightAcceptanceCapabilities({root:plan.root,...request}); if (probe?.passed===false || probe?.ready===false || probe?.blockers?.length) throw new Error(`Fixed capability preflight failed: ${(probe.blockers || []).join('; ')}`); return {...probe,ready:true}; },
       authProbe: () => probeLocalAuthentication({codexBin:options.codexBin,profile:options.profile,root:plan.root})});
     const version=process.versions.node.split('.').map(Number);
-    if (!isSupportedRuntimePlatform() || version[0]<22 || version[0]===22 && version[1]<13) { result.errors.push({kind:'runtime',message:'Requires macOS/Linux and Node.js 22.13 or later.'}); result.ready=false; }
+    if (!isSupportedRuntimePlatform() || version[0]<22 || version[0]===22 && version[1]<13) { result.errors.push({kind:'runtime',message:'Requires macOS, Linux, or Windows and Node.js 22.13 or later.'}); result.ready=false; }
+    const platformCheck = preflightPlatformCapabilities({ root: plan.root, stateDir: plan.stateDir, command: options.command, capabilities: result.capabilities.map(item => item.capability) });
+    if (!platformCheck.ok) { result.errors.push(...platformCheck.errors); result.ready = false; }
     if (plan.fingerprint() !== plan.planHash || snapshotRuntime().hash !== runtime.hash) throw new Error('Plan/runtime changed during preflight.');
     if (plan.state.recovery?.dependency_hash && snapshotDependencies(plan.root).sha256 !== plan.state.recovery.dependency_hash) throw new Error('Installed dependency identity changed since migration.');
     if (plan.state.recovery?.recipe_config_hash && recipeConfiguration(plan.root) !== plan.state.recovery.recipe_config_hash) throw new Error('Reviewed npm recipe script configuration changed since migration.');
@@ -810,7 +836,7 @@ async function execute(argv, lifecycle = {}) {
     if (!r.subdivision && role === 'worker') {
       const id = randomUUID();
       const directory = path.join(plan.stateDir, 'subdivisions', `${step.id}-${id}`);
-      fs.mkdirSync(directory, { recursive: true, mode: 0o700 });
+      ensurePrivateDirectory(directory);
       const inventory = snapshotSource(plan.root, mutableHostPaths(step));
       const dirtyPaths = new Set([git(plan.root, 'diff', '--name-only', 'HEAD', '-z'), git(plan.root, 'ls-files', '--others', '--exclude-standard', '-z')].flatMap(value => value.split('\0').filter(Boolean)));
       const partialFiles = inventory.files.filter(file => dirtyPaths.has(file.path));

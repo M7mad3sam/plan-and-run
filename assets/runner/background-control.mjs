@@ -6,7 +6,7 @@ import { fileURLToPath, pathToFileURL } from 'node:url';
 import { redact } from './failure-report.mjs';
 import { startOwnedWake } from './owned-wake.mjs';
 import { backgroundProcessIdentity, publishBackgroundSession } from './background-ownership.mjs';
-import { assertNoSymlinkComponents, ensurePrivateDirectory, openPrivateFileForWrite, readPrivateRegularBytes, writeAtomicPrivateFile, writePrivateFileExclusive } from './platform-fs.mjs';
+import { assertNoSymlinkComponents, canonicalPath, ensurePrivateDirectory, openPrivateFileForWrite, readPrivateRegularBytes, writeAtomicPrivateFile, writePrivateFileExclusive } from './platform-fs.mjs';
 import { probeProcessPresence } from './platform-process.mjs';
 
 const ownDirectory = path.dirname(fileURLToPath(import.meta.url));
@@ -106,7 +106,7 @@ export function inspectBackground(sessionFile) {
 }
 
 export function latestBackground(stateDir, root) {
-  root = fs.realpathSync(root); stateDir = contained(root, path.resolve(root, stateDir));
+  root = canonicalPath(root); stateDir = contained(root, path.resolve(root, stateDir));
   const directory = contained(root, path.join(stateDir, 'background'));
   if (!fs.existsSync(directory)) return null;
   const sessions = fs.readdirSync(directory).filter(name => uuid.test(name)).map(name => {

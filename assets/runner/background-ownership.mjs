@@ -2,7 +2,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import os from 'node:os';
 import { createHash } from 'node:crypto';
-import { assertNoSymlinkComponents, ensurePrivateDirectory } from './platform-fs.mjs';
+import { assertNoSymlinkComponents, canonicalPath, ensurePrivateDirectory } from './platform-fs.mjs';
 import { probeProcessPresence, probeManagedGroupPresence, queryProcessIdentity } from './platform-process.mjs';
 
 const UUID = /^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/;
@@ -61,7 +61,7 @@ function validateWake(root, directory, session, own) {
 
 /** Read-only. Never signals, deletes, adopts, repairs or starts any resource. */
 export function inspectBackgroundOwnership({ root, stateDir, planId = path.basename(stateDir), ownSession } = {}) {
-  root = fs.realpathSync(root); stateDir = safe(root, path.resolve(root, stateDir));
+  root = canonicalPath(root); stateDir = safe(root, path.resolve(root, stateDir));
   require(typeof planId === 'string' && /^[a-z0-9-]+$/.test(planId), 'invalid plan identity');
   const tree = safe(root, path.join(stateDir, 'background')), files = [], sessions = [];
   if (!fs.existsSync(tree)) { require(!ownSession, 'own controller session is missing'); return { files, sessions }; }
@@ -127,7 +127,7 @@ export function inspectBackgroundOwnership({ root, stateDir, planId = path.basen
 
 /** Serialize publication with the same guard used by foreground lock changes. */
 export function publishBackgroundSession({ root, stateDir, planId }, publish) {
-  root = fs.realpathSync(root); stateDir = safe(root, path.resolve(root, stateDir));
+  root = canonicalPath(root); stateDir = safe(root, path.resolve(root, stateDir));
   ensurePrivateDirectory(stateDir);
   const guard = safe(root, path.join(stateDir, 'lock-guard'));
   try { ensurePrivateDirectory(guard, { recursive: false }); }
