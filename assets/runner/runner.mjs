@@ -467,11 +467,11 @@ function selection(plan, options) {
   if (!ids.includes(from) || !ids.includes(to) || ids.indexOf(from) > ids.indexOf(to)) throw new Error('Unknown or reversed package range.');
   return plan.manifest.steps.slice(ids.indexOf(from), ids.indexOf(to) + 1);
 }
-async function waitUntil(time, signal) {
-  while (!signal.aborted && Date.now() < time) {
+async function waitUntil(time, signal, now = () => Date.now()) {
+  while (!signal.aborted && now() < time) {
     await new Promise(resolve => {
       const done = () => { clearTimeout(timer); signal.removeEventListener('abort', done); resolve(); };
-      const timer = setTimeout(done, Math.min(30_000, time - Date.now()));
+      const timer = setTimeout(done, Math.min(30_000, time - now()));
       signal.addEventListener('abort', done, { once: true });
     });
   }
@@ -534,6 +534,9 @@ Return ONLY the separate ${role} JSON. It cannot mark the parent package complet
 
 async function execute(argv, lifecycle = {}) {
   const options = parseOptions(argv);
+  const now = lifecycle.clock?.now ?? (() => Date.now());
+  const waitForDeadline = lifecycle.clock?.waitUntil ?? ((time, signal) => waitUntil(time, signal, now));
+  const classify = result => classifyFailure({ ...result, now: now() });
   const output = value => console.log(publicProjection(value));
   if (options.help) { output(HELP); return 0; }
   if ((process.env.CODEX_PLAN_WORKER === '1' || process.env.CODEX_RECOVERY_SUPERVISOR === '1') && !['status', 'dry-run'].includes(options.command)) {
@@ -785,13 +788,13 @@ async function execute(argv, lifecycle = {}) {
     if (failure.kind === 'rate-limit') {
       entry.rate_limit_count = (entry.rate_limit_count || 0) + 1;
       const delay = retryDelayMs({ attempt: entry.rate_limit_count, baseMs: options.retryDelaySeconds * 1000, maxMs: options.maxDelaySeconds * 1000, retryAfterMs: failure.retryAfterMs });
-      entry.retry_at = new Date(Date.now() + delay).toISOString();
+      entry.retry_at = new Date(now() + delay).toISOString();
       r.next_action = `retry-${actor}`; r.waiting_actor = actor; r.phase = 'waiting'; save();
       return !options.maxRateRetries || entry.rate_limit_count <= options.maxRateRetries;
     }
     r.transport_count++;
     r.next_action = `retry-${actor}`; r.waiting_actor = actor; r.phase = 'waiting';
-    entry.retry_at = new Date(Date.now() + transportRetryDelayMs({ attempt: r.transport_count, baseMs: options.retryDelaySeconds * 1000, maxMs: options.maxDelaySeconds * 1000, retryAfterMs: failure.retryAfterMs })).toISOString();
+    entry.retry_at = new Date(now() + transportRetryDelayMs({ attempt: r.transport_count, baseMs: options.retryDelaySeconds * 1000, maxMs: options.maxDelaySeconds * 1000, retryAfterMs: failure.retryAfterMs })).toISOString();
     save(); return r.transport_count <= options.maxTransportRetries;
   };
   const recoverPressure = (step, entry, failure, role, attemptId) => {
@@ -836,7 +839,7 @@ async function execute(argv, lifecycle = {}) {
       if (actor.retry_at || entry.retry_at) {
         const deadline = Math.max(...[actor.retry_at, entry.retry_at].filter(Boolean).map(Date.parse));
         if (!Number.isFinite(deadline)) throw new Error('Invalid saved acceptance reviewer retry deadline.');
-        await waitUntil(deadline, controller.signal);
+        await waitForDeadline(deadline, controller.signal);
         // An interrupted wait must retain the provider's minimum retry time.
         if (controller.signal.aborted) throw Object.assign(new Error('Acceptance review interrupted'), { code: 'ACCEPTANCE_EXTERNAL' });
         delete actor.retry_at; delete entry.retry_at; save();
@@ -857,7 +860,7 @@ async function execute(argv, lifecycle = {}) {
       const permanent = permanentProviderFailure(result);
       if (permanent) throw Object.assign(new Error(`Acceptance reviewer ${permanent.kind}: ${permanent.message}`), { code: 'ACCEPTANCE_EXTERNAL' });
       if (result.code !== 0 || !result.turnCompleted || result.turnFailed || result.timedOut) {
-        const failure = result.timedOut ? { kind: 'transport', message: 'Acceptance reviewer timeout' } : classifyFailure(result);
+        const failure = result.timedOut ? { kind: 'transport', message: 'Acceptance reviewer timeout' } : classify(result);
         if (['rate-limit', 'transport'].includes(failure.kind) && options.recovery) {
           const used = failure.kind === 'rate-limit' ? entry.rate_limit_count = (entry.rate_limit_count || 0) + 1 : ++r.transport_count;
           const limit = failure.kind === 'rate-limit' ? options.maxRateRetries : options.maxTransportRetries;
@@ -865,7 +868,7 @@ async function execute(argv, lifecycle = {}) {
           // Save the final failure's cooldown even when its finite budget is
           // exhausted. Explicit budget increases must still honor Retry-After.
           const delay = failure.kind === 'transport' ? transportRetryDelayMs : retryDelayMs;
-          actor.retry_at = new Date(Date.now() + delay({ attempt: used, baseMs: options.retryDelaySeconds * 1000, maxMs: options.maxDelaySeconds * 1000, retryAfterMs: failure.retryAfterMs })).toISOString(); preserveReviewerCooldown(entry); save();
+          actor.retry_at = new Date(now() + delay({ attempt: used, baseMs: options.retryDelaySeconds * 1000, maxMs: options.maxDelaySeconds * 1000, retryAfterMs: failure.retryAfterMs })).toISOString(); preserveReviewerCooldown(entry); save();
           if (!(failure.kind === 'rate-limit' && limit === 0) && used > limit) throw Object.assign(new Error(`Acceptance reviewer ${failure.kind} retry budget exhausted`), { code: 'ACCEPTANCE_PROVIDER_BUDGET' });
           continue;
         }
@@ -1005,7 +1008,7 @@ async function execute(argv, lifecycle = {}) {
         if (entry.retry_at) {
           const deadline = Date.parse(entry.retry_at);
           if (!Number.isFinite(deadline)) throw new Error('Invalid saved retry deadline.');
-          if (deadline > Date.now()) { log(`Package ${step.id}: waiting until ${entry.retry_at}; Ctrl+C saves this wait.`); await waitUntil(deadline, controller.signal); }
+          if (deadline > now()) { log(`Package ${step.id}: waiting until ${entry.retry_at}; Ctrl+C saves this wait.`); await waitForDeadline(deadline, controller.signal); }
         }
         if (controller.signal.aborted) { entry.status = 'interrupted'; save(); return interruptedCode; }
         if (r.phase === 'waiting') r.phase = r.waiting_actor || (r.next_action === 'retry-supervisor' ? 'supervisor' : 'worker');
@@ -1102,7 +1105,7 @@ async function execute(argv, lifecycle = {}) {
             return attention(step, entry, `Provider ${permanent.kind} requires operator action: ${permanent.message}`, 1);
           }
           if (result.code !== 0 || result.turnFailed || !result.turnCompleted || result.timedOut) {
-            let failure = result.timedOut ? { kind: 'transport', message: 'Recovery supervisor exceeded timeout', retryAfterMs: null } : classifyFailure(result);
+            let failure = result.timedOut ? { kind: 'transport', message: 'Recovery supervisor exceeded timeout', retryAfterMs: null } : classify(result);
             if (classifyTokenPressure(failure).explicit) failure = { ...failure, kind: 'rate-limit' };
             fail(step, entry, result, failure.kind, `Recovery supervisor: ${failure.message}`);
             if (['rate-limit', 'transport'].includes(failure.kind)) {
@@ -1201,7 +1204,7 @@ async function execute(argv, lifecycle = {}) {
             return attention(step, entry, `Provider ${permanent.kind} requires operator action: ${permanent.message}`, 1);
           }
           if (result.code !== 0 || result.turnFailed || !result.turnCompleted || result.timedOut) {
-            let failure = result.timedOut ? { kind: 'transport', message: `${role} exceeded timeout`, retryAfterMs: null } : classifyFailure(result);
+            let failure = result.timedOut ? { kind: 'transport', message: `${role} exceeded timeout`, retryAfterMs: null } : classify(result);
             if (classifyTokenPressure(failure).explicit) failure = { ...failure, kind: 'rate-limit' };
             fail(step, entry, result, failure.kind, `${role}: ${failure.message}`);
             if (['rate-limit', 'transport'].includes(failure.kind)) {
@@ -1305,7 +1308,7 @@ async function execute(argv, lifecycle = {}) {
         else {
           let final;
           try { final = readJson(result.resultFile); } catch { /* Incomplete output cannot complete a package. */ }
-          let classified = result.code !== 0 || result.turnFailed || result.errors.length ? classifyFailure(result) : null;
+          let classified = result.code !== 0 || result.turnFailed || result.errors.length ? classify(result) : null;
           if (classifyTokenPressure(classified).explicit) classified = { ...classified, kind: 'rate-limit' };
           if (result.code === 0 && result.turnCompleted && !result.turnFailed) {
             try { validateWorkerResult(final, { step, attemptId, acceptanceProfile: plan.acceptanceProfile }); clearProtocolFeedback(r, role); }

@@ -80,8 +80,8 @@ function resetValue(value, milliseconds, now) {
   return durationMs(value) ?? (typeof value === "string" ? dateDelay(value, now) : null);
 }
 
-function retryHints(events, diagnostic) {
-  const hints = [], now = Date.now();
+function retryHints(events, diagnostic, now = Date.now()) {
+  const hints = [];
   const add = value => { if (Number.isFinite(value) && value >= 0) hints.push(value); };
   const entry = (key, value) => {
     const normalized = key.toLowerCase().replace(/[-_]/g, "");
@@ -108,7 +108,7 @@ function retryHints(events, diagnostic) {
 }
 
 /** Classify provider diagnostics only. Tool events and worker prose are deliberately ignored. */
-export function classifyFailure({ errors = [], stderr = "", code = 1, signal = null } = {}) {
+export function classifyFailure({ errors = [], stderr = "", code = 1, signal = null, now = Date.now() } = {}) {
   const events = Array.isArray(errors) ? errors.filter(event => {
     if (!object(event) || !["error", "turn.failed"].includes(event.type)) return false;
     const primary = [event.message, event.error?.message, typeof event.error === "string" ? event.error : ""].filter(nonempty);
@@ -141,7 +141,7 @@ export function classifyFailure({ errors = [], stderr = "", code = 1, signal = n
   const kind = authentication.test(classifiedDiagnostic) ? "authentication" : quota.test(classifiedDiagnostic) ? "quota"
     : configuration.test(classifiedDiagnostic) ? "configuration" : rate.test(classifiedDiagnostic) ? "rate-limit"
       : missingSession.test(classifiedDiagnostic) ? "missing-session" : [2, 127].includes(code) ? "configuration" : transport.test(classifiedDiagnostic) || ["SIGKILL", "SIGTERM", "SIGHUP"].includes(signal) ? "transport" : "failure";
-  return { kind, message: diagnostic || `Codex exited with code ${code}${signal ? ` (signal ${signal})` : ""}.`, retryAfterMs: retryHints(events, diagnostic) };
+  return { kind, message: diagnostic || `Codex exited with code ${code}${signal ? ` (signal ${signal})` : ""}.`, retryAfterMs: retryHints(events, diagnostic, now) };
 }
 
 /** A provider minimum may exceed the local cap; jitter never reduces a requested wait. */
