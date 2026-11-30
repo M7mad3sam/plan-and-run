@@ -1,8 +1,8 @@
-name: Verify Windows WSL2 launcher
+name: Verify Windows support
 
 on:
   push:
-    branches: [main]
+    branches: [main, feat/native-windows]
   pull_request:
 
 permissions:
@@ -17,3 +17,22 @@ jobs:
       - name: Check PowerShell launcher routing with fake WSL
         shell: pwsh
         run: ./scripts/windows-launcher.test.ps1
+
+  native-windows:
+    strategy:
+      fail-fast: false
+      matrix:
+        node: ['22', '24']
+    runs-on: windows-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v7.0.1
+      - uses: actions/setup-node@v7.1.0
+        with:
+          node-version: ${{ matrix.node }}
+      - name: Validate modules, specs, and metadata
+        run: npm run check
+      - name: Run synthetic native Windows demo
+        run: npm run demo
+      - name: Run Phase 1 native Windows and quota recovery test suite
+        run: node --test --test-concurrency=1 assets/runner/windows-process.test.mjs assets/runner/windows-fs.test.mjs assets/runner/quota-recovery.test.mjs assets/runner/protocol.test.mjs assets/runner/recovery.test.mjs assets/runner/range-preflight.test.mjs

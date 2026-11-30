@@ -1,11 +1,32 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { randomUUID } from 'node:crypto';
+import { callWindowsUtilitySync } from './windows-bridge.mjs';
 
 /**
  * Platform-neutral filesystem privacy and link-containment helpers.
- * Phase 0 encapsulates existing POSIX semantics without altering behavior.
+ *
+ * POSIX: enforces O_NOFOLLOW, lstatSync symlink rejection, nlink === 1, and
+ * 0o700/0o600 permissions unchanged.
+ *
+ * Windows: applies protected, non-inheriting owner-only NTFS DACLs at
+ * creation time, rejects reparse points (symlinks, NTFS directory junctions,
+ * mount points), and validates + operates on the same opened handle wherever
+ * possible. This hardens against cross-user access and accidental link
+ * traversal; it does not claim complete TOCTOU protection or security
+ * isolation against a same-user malicious process.
  */
+
+function windowsError(result, fallbackMessage) {
+  const err = new Error(result?.message || fallbackMessage);
+  err.code = result?.code || 'WINDOWS_FS_ERROR';
+  if (result?.win32_error !== undefined) err.win32_error = result.win32_error;
+  return err;
+}
+
+export function canonicalPath(filePath) {
+  return process.platform === 'win32' ? fs.realpathSync.native(filePath) : fs.realpathSync(filePath);
+}
 
 export function assertNoSymlinkComponents(root, targetPath, { onSymlink, onParent, onPart } = {}) {
   let current = root;
@@ -20,30 +41,89 @@ export function assertNoSymlinkComponents(root, targetPath, { onSymlink, onParen
     }
     if (current !== targetPath && stat) onParent?.(current, stat);
   }
+  if (process.platform === 'win32') {
+    const check = callWindowsUtilitySync({ op: 'check_reparse_path', root, target: targetPath });
+    if (!check.ok) {
+      if (check.code === 'REPARSE_POINT') {
+        if (onSymlink) onSymlink(check.reparse_path || targetPath, null);
+        else throw new Error(`Path contains a forbidden Windows reparse point: ${check.reparse_path || targetPath}`);
+      } else {
+        throw windowsError(check, `Windows reparse-point check failed for ${targetPath}`);
+      }
+    }
+  }
   return targetPath;
 }
 
 export function ensurePrivateDirectory(directory, { recursive = true } = {}) {
+  if (process.platform === 'win32') {
+    const res = callWindowsUtilitySync({ op: 'ensure_private_dir', path: directory, recursive });
+    if (!res.ok) throw windowsError(res, `Failed to create private directory: ${directory}`);
+    return;
+  }
   fs.mkdirSync(directory, { recursive, mode: 0o700 });
 }
 
 export function enforcePrivateDirectoryPermissions(directory) {
+  if (process.platform === 'win32') {
+    const res = callWindowsUtilitySync({ op: 'enforce_private_dir', path: directory });
+    if (!res.ok) throw windowsError(res, `Failed to enforce owner-only NTFS ACL on directory: ${directory}`);
+    return;
+  }
   fs.chmodSync(directory, 0o700);
 }
 
-export function openPrivateFileForWrite(file) {
-  return fs.openSync(file, 'wx', 0o600);
-}
-
 export function writePrivateFileExclusive(file, data) {
+  if (process.platform === 'win32') {
+    const buf = Buffer.isBuffer(data) ? data : Buffer.from(String(data), 'utf8');
+    const res = callWindowsUtilitySync({ op: 'write_private_file_exclusive', path: file, data_base64: buf.toString('base64') });
+    if (!res.ok) throw windowsError(res, `Failed to create private file: ${file}`);
+    return;
+  }
   fs.writeFileSync(file, data, { flag: 'wx', mode: 0o600 });
 }
 
-export function isPrivateFileMode(stat) {
+export function openPrivateFileForWrite(file) {
+  if (process.platform === 'win32') {
+    // Apply owner-only NTFS DACL atomically at creation time, then open the created file.
+    writePrivateFileExclusive(file, Buffer.alloc(0));
+    return fs.openSync(file, 'r+');
+  }
+  return fs.openSync(file, 'wx', 0o600);
+}
+
+export function verifyPrivateFileSecurity(file) {
+  if (process.platform === 'win32') {
+    const res = callWindowsUtilitySync({ op: 'verify_private_file', path: file });
+    if (!res.ok) return { ok: false, code: res.code, message: res.message };
+    return { ok: res.acl_private === true, code: res.acl_private ? null : 'INSECURE_ACL', message: res.acl_reason || null };
+  }
+  const stat = fs.lstatSync(file, { throwIfNoEntry: false });
+  if (!stat?.isFile() || stat.nlink !== 1 || (stat.mode & 0o777) !== 0o600) {
+    return { ok: false, code: 'INSECURE_MODE', message: 'File is missing, linked, or not mode 0600.' };
+  }
+  return { ok: true, code: null, message: null };
+}
+
+export function isPrivateFileMode(stat, file = null) {
+  if (process.platform === 'win32') {
+    if (!file) return false;
+    return verifyPrivateFileSecurity(file).ok;
+  }
   return (stat.mode & 0o777) === 0o600;
 }
 
-export function readPrivateRegularBytes(file, { errorMessage = 'Private artifacts must be regular files, not links.' } = {}) {
+export function readPrivateRegularBytes(file, { errorMessage = 'Private artifacts must be regular files, not links.', requireAcl = true } = {}) {
+  if (process.platform === 'win32') {
+    const res = callWindowsUtilitySync({ op: 'read_private_file', path: file, require_acl: requireAcl });
+    if (!res.ok) {
+      if (['REPARSE_POINT', 'NOT_REGULAR_FILE', 'HARD_LINK', 'INSECURE_ACL'].includes(res.code)) {
+        throw Object.assign(new Error(`${errorMessage} (${res.message || res.code})`), { code: res.code });
+      }
+      throw windowsError(res, `Failed to read private regular file: ${file}`);
+    }
+    return Buffer.from(res.data_base64 || '', 'base64');
+  }
   const fd = fs.openSync(file, fs.constants.O_RDONLY | (fs.constants.O_NOFOLLOW || 0));
   try {
     const stat = fs.fstatSync(fd);
@@ -58,6 +138,21 @@ export function readPrivateRegularBytes(file, { errorMessage = 'Private artifact
 
 export function writeAtomicPrivateFile(file, bytes, { beforeReplace, unlinkTempOnError = true } = {}) {
   const temporary = `${file}.${randomUUID()}.tmp`;
+  if (process.platform === 'win32') {
+    try {
+      writePrivateFileExclusive(temporary, bytes);
+      beforeReplace?.();
+      const replaced = callWindowsUtilitySync({ op: 'replace_file', from: temporary, to: file });
+      if (!replaced.ok) throw windowsError(replaced, `Failed to replace private file: ${file}`);
+    } catch (error) {
+      if (unlinkTempOnError) {
+        try { fs.unlinkSync(temporary); }
+        catch (cleanup) { if (cleanup.code !== 'ENOENT') error.cleanup_error = cleanup.message; }
+      }
+      throw error;
+    }
+    return bytes;
+  }
   const fd = openPrivateFileForWrite(temporary);
   try {
     try {

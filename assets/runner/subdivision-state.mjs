@@ -13,7 +13,7 @@ const count = value => Number.isSafeInteger(value) && value >= 0 && value <= 1e6
 const text = (value, limit) => typeof value === 'string' && value.trim().length > 0 && value.length <= limit && !value.includes('\0');
 const keys = (value, required, optional = []) => object(value) && required.every(key => Object.hasOwn(value, key)) && Object.keys(value).every(key => [...required, ...optional].includes(key));
 const relative = value => text(value, 512) && !path.isAbsolute(value) && !/[\\:\x00-\x1f\x7f]/.test(value) && value.split('/').every(part => part && part !== '.' && part !== '..');
-const absolute = value => text(value, 4096) && path.isAbsolute(value) && path.normalize(value) === value && !/[\\\x00-\x1f\x7f]/.test(value);
+const absolute = value => text(value, 4096) && path.isAbsolute(value) && path.normalize(value) === value && (process.platform === 'win32' ? !/[\x00-\x1f\x7f]/.test(value) : !/[\\\x00-\x1f\x7f]/.test(value));
 const timestamp = value => text(value, 64) && /^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d\.\d{3}Z$/.test(value) && Number.isFinite(Date.parse(value));
 
 function lastAttempt(value, role) {

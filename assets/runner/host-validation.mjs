@@ -3,8 +3,9 @@ import path from 'node:path';
 import os from 'node:os';
 import { createHash, randomUUID } from 'node:crypto';
 import { execFileSync, spawnSync } from 'node:child_process';
-import { ensurePrivateDirectory, enforcePrivateDirectoryPermissions, openPrivateFileForWrite, writePrivateFileExclusive } from './platform-fs.mjs';
+import { canonicalPath, ensurePrivateDirectory, enforcePrivateDirectoryPermissions, openPrivateFileForWrite, writePrivateFileExclusive } from './platform-fs.mjs';
 import { signalManagedGroup } from './platform-process.mjs';
+import { runWindowsCommandInJob } from './windows-bridge.mjs';
 
 const COMMANDS = [['npm', 'test'], ['npm', 'run', 'check']];
 const HASH = /^[a-f0-9]{64}$/;
@@ -20,8 +21,8 @@ function git(root, ...args) {
 }
 
 function repository(root) {
-  const real = fs.realpathSync(root);
-  if (fs.realpathSync(git(real, 'rev-parse', '--show-toplevel').trim()) !== real) {
+  const real = canonicalPath(root);
+  if (canonicalPath(git(real, 'rev-parse', '--show-toplevel').trim()) !== real) {
     throw new Error('Host validation requires the Git working-tree root.');
   }
   return real;
@@ -110,8 +111,11 @@ export function snapshotSource(root, mutablePaths = []) {
 
 function npmCli() {
   const candidates = (process.env.PATH || '').split(path.delimiter).filter(Boolean).map(dir => path.join(dir, 'npm'));
-  candidates.push(path.resolve(path.dirname(process.execPath), '../lib/node_modules/npm/bin/npm-cli.js'),
-    '/usr/local/lib/node_modules/npm/bin/npm-cli.js', '/opt/homebrew/lib/node_modules/npm/bin/npm-cli.js');
+  candidates.push(
+    path.resolve(path.dirname(process.execPath), 'node_modules/npm/bin/npm-cli.js'),
+    path.resolve(path.dirname(process.execPath), '../lib/node_modules/npm/bin/npm-cli.js'),
+    '/usr/local/lib/node_modules/npm/bin/npm-cli.js', '/opt/homebrew/lib/node_modules/npm/bin/npm-cli.js',
+  );
   for (const candidate of candidates) {
     try {
       const file = fs.realpathSync(candidate);
@@ -145,7 +149,7 @@ function summary(evidence) {
     + `. Source ${evidence.source.sha256.slice(0, 12)}.`;
 }
 
-export function captureHostValidation({ root, packageId, planHash, outputDir, mutablePaths = [], recipeId, automatic = null, onJournal = () => {} }) {
+export function captureHostValidation({ root, packageId, planHash, outputDir, mutablePaths = [], recipeId, automatic = null, onJournal = () => {}, timeoutMs = TIMEOUT_MS }) {
   root = repository(root);
   identity(packageId, planHash);
   if (recipeId !== 'npm-checks') throw new Error('Unknown or unauthorized host recipe.');
@@ -174,20 +178,29 @@ export function captureHostValidation({ root, packageId, planHash, outputDir, mu
   const env = isolatedEnvironment(dataDirectory);
   const run = (argv, index, environment = env) => {
     const logFile = statePath(root, path.join(outputDir, `${prefix}-${index + 1}.log`));
-    const fd = openPrivateFileForWrite(logFile);
     onJournal({ check: { index, argv, log_file: path.relative(root, logFile), phase: 'pending' } });
     let result;
-    try {
-      result = spawnSync(process.execPath, [npm, ...argv.slice(1)], {
-        cwd: root, env: environment, shell: false, detached: !automatic, stdio: ['ignore', fd, fd], timeout: TIMEOUT_MS, killSignal: 'SIGKILL'
+    if (process.platform === 'win32') {
+      // Every Windows host-validation command runs inside an isolated Win32 Job Object
+      // with creation-time private log ACL, bounded timeout, atomic tree termination,
+      // and verified ActiveProcesses === 0 before continuing or emitting evidence.
+      result = runWindowsCommandInJob(process.execPath, [npm, ...argv.slice(1)], {
+        cwd: root, env: environment, logFile, timeoutMs,
       });
-      // npm scripts may create test workers. Clean the isolated process group
-      // after exit/timeout so surviving descendants cannot affect later checks.
-      if (result.pid && !automatic) {
-        signalManagedGroup(result.pid, 'SIGKILL');
-      }
-      if (result.error) fs.writeSync(fd, `\nHost validation process error: ${result.error.code || 'UNKNOWN'}\n`);
-    } finally { fs.closeSync(fd); }
+    } else {
+      const fd = openPrivateFileForWrite(logFile);
+      try {
+        result = spawnSync(process.execPath, [npm, ...argv.slice(1)], {
+          cwd: root, env: environment, shell: false, detached: !automatic, stdio: ['ignore', fd, fd], timeout: timeoutMs, killSignal: 'SIGKILL',
+        });
+        // npm scripts may create test workers. Clean the isolated process group
+        // after exit/timeout so surviving descendants cannot affect later checks.
+        if (result.pid && !automatic) {
+          signalManagedGroup(result.pid, 'SIGKILL');
+        }
+        if (result.error) fs.writeSync(fd, `\nHost validation process error: ${result.error.code || 'UNKNOWN'}\n`);
+      } finally { fs.closeSync(fd); }
+    }
     return { command: argv.join(' '), argv: [...argv], exit_code: Number.isInteger(result.status) ? result.status : null,
       signal: result.signal || null, passed: result.status === 0 && !result.error && !result.signal,
       log_file: path.relative(root, logFile), log_sha256: fileHash(logFile),

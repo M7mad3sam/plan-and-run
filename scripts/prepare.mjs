@@ -4,11 +4,12 @@ import { constants } from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { execFileSync } from 'node:child_process';
+import { canonicalPath } from '../assets/runner/platform-fs.mjs';
 import { validateRecoveryConfiguration } from '../assets/runner/recovery.mjs';
 import { validateAcceptanceProfile } from '../assets/runner/acceptance-policy.mjs';
 
 const DEFAULT_SKILL_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
-const RUNTIME_FILES = ['runner.mjs', 'platform-fs.mjs', 'platform-process.mjs', 'protocol.mjs', 'provider-outcome.mjs', 'worker-progress.mjs', 'failure-report.mjs', 'run.mjs', 'recovery.mjs', 'host-validation.mjs', 'automatic-host-validation.mjs', 'host-validation-helper.mjs', 'runtime-reconciliation.mjs', 'runtime-artifacts.mjs', 'subdivision.mjs', 'subdivision-state.mjs', 'acceptance-policy.mjs', 'acceptance-lifecycle.mjs', 'acceptance-adapters.mjs', 'python-dependencies.mjs', 'acceptance-postgres.mjs', 'acceptance-helper.mjs', 'acceptance-fixtures.md', 'background-control.mjs', 'background-ownership.mjs', 'background-child.mjs', 'background-runner.mjs', 'owned-wake.mjs', 'range-preflight.mjs', 'auth-readiness.mjs', 'unattended.mjs', 'unattended-cleanup.mjs', 'LICENSE'];
+const RUNTIME_FILES = ['runner.mjs', 'platform-fs.mjs', 'platform-process.mjs', 'windows-bridge.mjs', 'windows-job-host.cs', 'windows-native-utils.cs', 'protocol.mjs', 'provider-outcome.mjs', 'worker-progress.mjs', 'failure-report.mjs', 'run.mjs', 'recovery.mjs', 'host-validation.mjs', 'automatic-host-validation.mjs', 'host-validation-helper.mjs', 'runtime-reconciliation.mjs', 'runtime-artifacts.mjs', 'subdivision.mjs', 'subdivision-state.mjs', 'acceptance-policy.mjs', 'acceptance-lifecycle.mjs', 'acceptance-adapters.mjs', 'python-dependencies.mjs', 'acceptance-postgres.mjs', 'acceptance-helper.mjs', 'acceptance-fixtures.md', 'background-control.mjs', 'background-ownership.mjs', 'background-child.mjs', 'background-runner.mjs', 'owned-wake.mjs', 'range-preflight.mjs', 'auth-readiness.mjs', 'unattended.mjs', 'unattended-cleanup.mjs', 'LICENSE'];
 const IGNORE_RULE = '/.codex-plan-runner/';
 
 function fail(message) { throw new Error(message); }
@@ -73,14 +74,14 @@ export function validateSpec(spec) {
 
 async function canonicalRepo(input) {
   nonempty(input, '--repo');
-  const repo = await fs.realpath(path.resolve(input));
+  const repo = canonicalPath(path.resolve(input));
   if (!(await fs.stat(repo)).isDirectory()) fail('--repo must name a Git repository root.');
   const env = { ...process.env, GIT_OPTIONAL_LOCKS: '0' };
   for (const key of ['GIT_DIR', 'GIT_WORK_TREE', 'GIT_INDEX_FILE', 'GIT_COMMON_DIR', 'GIT_OBJECT_DIRECTORY', 'GIT_ALTERNATE_OBJECT_DIRECTORIES']) delete env[key];
   const git = (...args) => execFileSync('git', ['-C', repo, 'rev-parse', ...args], { encoding: 'utf8', env, stdio: ['ignore', 'pipe', 'pipe'] }).trim();
   try {
     if (git('--is-inside-work-tree') !== 'true') fail('--repo must be a Git working-tree root.');
-    if (await fs.realpath(git('--show-toplevel')) !== repo) fail('--repo must name the Git root, not a subdirectory.');
+    if (canonicalPath(git('--show-toplevel')) !== repo) fail('--repo must name the Git root, not a subdirectory.');
     git('--verify', 'HEAD^{commit}');
   } catch (error) {
     if (error.message.startsWith('--repo')) throw error;
