@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { spawnSync } from 'node:child_process';
+import { spawn, spawnSync } from 'node:child_process';
 import {
   assertNoSymlinkComponents,
   canonicalPath,
@@ -112,4 +112,57 @@ test('Windows chunked readPrivateRegularBytes reads >6.5 MiB private logs cleanl
   const readBack = readPrivateRegularBytes(bigLog);
   assert.equal(readBack.length, payload.length);
   assert.equal(readBack.equals(payload), true);
+});
+
+test('Windows ensurePrivateDirectory({ recursive: false }) is kernel-atomic under concurrent racers', { skip: !isWin }, async t => {
+  const root = tempDir(t, 'plan-win-lockguard-');
+  const guard = path.join(root, 'lock-guard');
+  const goFile = path.join(root, 'go');
+  const platformFsUrl = new URL('./platform-fs.mjs', import.meta.url).href;
+  const racerScript = `
+    import fs from 'node:fs';
+    import { ensurePrivateDirectory } from ${JSON.stringify(platformFsUrl)};
+    // Warm up the Windows utility bridge before the barrier so all racers hit CreateDirectoryW together.
+    ensurePrivateDirectory(${JSON.stringify(root)}, { recursive: true });
+    fs.writeFileSync(process.argv[1], 'ready');
+    while (!fs.existsSync(${JSON.stringify(goFile)})) {}
+    try {
+      ensurePrivateDirectory(${JSON.stringify(guard)}, { recursive: false });
+      console.log('WON');
+    } catch (error) {
+      console.log('ERR:' + (error.code || error.message));
+    }
+  `;
+
+  const racers = [];
+  const readyFiles = [];
+  for (let i = 0; i < 6; i++) {
+    const readyFile = path.join(root, `ready-${i}`);
+    readyFiles.push(readyFile);
+    const child = spawn(process.execPath, ['--input-type=module', '-e', racerScript, readyFile], {
+      stdio: ['ignore', 'pipe', 'pipe'],
+      windowsHide: true,
+    });
+    let stdout = '';
+    let stderr = '';
+    child.stdout.on('data', chunk => { stdout += chunk.toString(); });
+    child.stderr.on('data', chunk => { stderr += chunk.toString(); });
+    racers.push({
+      child,
+      done: new Promise(resolve => child.once('close', code => resolve({ code, stdout: stdout.trim(), stderr: stderr.trim() }))),
+    });
+  }
+
+  const deadline = Date.now() + 30000;
+  while (readyFiles.some(f => !fs.existsSync(f)) && Date.now() < deadline) {
+    await new Promise(r => setTimeout(r, 25));
+  }
+  assert.ok(readyFiles.every(f => fs.existsSync(f)), 'all racers should warm up before the barrier');
+  fs.writeFileSync(goFile, 'go');
+
+  const outcomes = await Promise.all(racers.map(r => r.done));
+  const winners = outcomes.filter(o => o.stdout === 'WON');
+  const eexist = outcomes.filter(o => o.stdout === 'ERR:EEXIST');
+  assert.equal(winners.length, 1, `expected exactly 1 winner, got ${JSON.stringify(outcomes)}`);
+  assert.equal(eexist.length, 5, `expected exactly 5 EEXIST losers, got ${JSON.stringify(outcomes)}`);
 });

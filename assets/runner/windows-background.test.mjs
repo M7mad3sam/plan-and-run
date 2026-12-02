@@ -85,6 +85,12 @@ process.stdin.on('end', async () => {
     process.exit(1);
   }
 
+  if (cfg.releaseGateFile) {
+    const gateDeadline = Date.now() + 30000;
+    while (!fs.existsSync(cfg.releaseGateFile) && Date.now() < gateDeadline) {
+      await new Promise(r => setTimeout(r, 25));
+    }
+  }
   if (cfg.waitMs) await new Promise(r => setTimeout(r, cfg.waitMs));
 
   const git = (...a) => execFileSync('git', a, { encoding: 'utf8' }).trim();
@@ -143,7 +149,7 @@ function createFixture(t, { slug = 'win-bg-plan', workerConfig = {}, strict = fa
     return file;
   };
 
-  write('.gitignore', '/.codex-plan-runner/\nworker-calls.jsonl\nworker-config.json\ngrandchild.pid\n');
+  write('.gitignore', '/.codex-plan-runner/\nworker-calls.jsonl\nworker-config.json\ngrandchild.pid\nrelease.gate\n');
   write(`${planDir}/source.md`, '# Source\nSynthetic Windows background plan.\n');
   write(`${planDir}/contract.md`, '# Contract\nSynthetic local checks only.\n');
   write(`${planDir}/worker-contract.md`, '# Worker Contract\nWrite receipt and handoff.\n');
@@ -245,7 +251,7 @@ function createFixture(t, { slug = 'win-bg-plan', workerConfig = {}, strict = fa
         }
       }
     }
-    fs.rmSync(container, { recursive: true, force: true });
+    fs.rmSync(container, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
   });
 
   return {
@@ -280,7 +286,9 @@ function createFixture(t, { slug = 'win-bg-plan', workerConfig = {}, strict = fa
 }
 
 test('Windows background launch -> live logs -> status -> completion enforces NTFS ACLs, disabled win32 wake journal, and secret redaction', { skip: !isWin }, async t => {
-  const f = createFixture(t, { workerConfig: { waitMs: 2500 } });
+  const f = createFixture(t);
+  const releaseGateFile = path.join(f.root, 'release.gate');
+  f.writeConfig({ releaseGateFile });
 
   // Launch with stdio: 'ignore' to prove detachment survives closed launcher stdio.
   const launched = f.runCli(['launch', '--step', '01', '--json'], { stdio: 'ignore' });
@@ -294,10 +302,19 @@ test('Windows background launch -> live logs -> status -> completion enforces NT
   await until(() => f.calls().length === 1, 'live background worker start');
 
   // Reading logs while the background child is actively writing raw.log must succeed (FILE_SHARE_WRITE).
+  const inProcessLiveLogs = backgroundLogs(sessionFile);
+  assert.match(inProcessLiveLogs, /Starting package 01/);
+  assert.equal(inProcessLiveLogs.includes('sk-win-bg-secret-999999999999'), false);
   const liveLogs = f.runCli(['logs', '--session', id]);
   assert.equal(liveLogs.status, 0, liveLogs.stderr);
   assert.match(liveLogs.stdout, /Starting package 01/);
   assert.equal(liveLogs.stdout.includes('sk-win-bg-secret-999999999999'), false);
+  // Prove the worker and controller were still live (holding raw.log open) when both log reads succeeded.
+  assert.equal(fs.existsSync(path.join(sessionDir, 'result.json')), false, 'controller must still be live during live log read');
+  assert.equal(inspectBackground(sessionFile).process_alive, true, 'background controller must still hold raw.log open');
+
+  // Release the worker gate so the session finishes cleanly.
+  fs.writeFileSync(releaseGateFile, 'go\n');
 
   const finalResult = await until(() => {
     const file = path.join(sessionDir, 'result.json');
@@ -494,7 +511,8 @@ test('Windows background launch still rejects strict acceptance capabilities in 
   assert.equal(res.status, 2, res.stdout + '\n' + res.stderr);
   const report = JSON.parse(res.stdout);
   assert.equal(report.ready, false);
-  assert.ok(report.errors.some(err => /Strict acceptance capabilities.*npm-checks.*not yet supported on native Windows/i.test(err.message)));
+  const strictErrors = report.errors.filter(err => /Strict acceptance capabilities.*npm-checks.*not yet supported on native Windows/i.test(err.message));
+  assert.equal(strictErrors.length, 1, `expected single deduplicated strict-capability error, got ${JSON.stringify(report.errors)}`);
   assert.equal(f.sessions().length, 0);
   assert.equal(f.calls().length, 0);
 });

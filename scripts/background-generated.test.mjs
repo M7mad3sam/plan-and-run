@@ -120,7 +120,7 @@ test('moved generated bundle detaches closed stdio and preserves ordinary fiftee
 });
 
 test('moved generated bundle stops its owned background worker and resumes saved partial work', async t=>{
-  const f=fixture(t,15000);
+  const f=fixture(t,process.platform==='win32'?25000:15000);
   const launch=JSON.parse(ok(command(f,['launch','--step','15','--json'])).stdout);
   await until(()=>calls(f).length===1,'first synthetic worker');
   const before=await until(()=>{const entry=read(f.state).steps['15'];return entry?.thread_id&&entry;},'saved worker thread');

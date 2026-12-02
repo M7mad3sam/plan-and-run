@@ -673,11 +673,9 @@ async function execute(argv, lifecycle = {}) {
       authProbe: () => probeLocalAuthentication({codexBin:options.codexBin,profile:options.profile,root:plan.root})});
     const version=process.versions.node.split('.').map(Number);
     if (!isSupportedRuntimePlatform() || version[0]<22 || version[0]===22 && version[1]<13) { result.errors.push({kind:'runtime',message:'Requires macOS, Linux, or Windows and Node.js 22.13 or later.'}); result.ready=false; }
-    const requestedCapabilities = [
-      ...result.capabilities.map(item => item.capability),
-      ...result.errors.filter(item => item.kind === 'capability' && item.capability).map(item => item.capability),
-    ];
-    const platformCheck = preflightPlatformCapabilities({ root: plan.root, stateDir: plan.stateDir, command: options.command, capabilities: requestedCapabilities });
+    const reportedCapabilities = new Set(result.errors.filter(item => item.kind === 'capability' && item.capability).map(item => item.capability));
+    const unreportedCapabilities = result.capabilities.map(item => item.capability).filter(cap => !reportedCapabilities.has(cap));
+    const platformCheck = preflightPlatformCapabilities({ root: plan.root, stateDir: plan.stateDir, command: options.command, capabilities: unreportedCapabilities });
     if (!platformCheck.ok) { result.errors.push(...platformCheck.errors); result.ready = false; }
     if (plan.fingerprint() !== plan.planHash || snapshotRuntime().hash !== runtime.hash) throw new Error('Plan/runtime changed during preflight.');
     if (plan.state.recovery?.dependency_hash && snapshotDependencies(plan.root).sha256 !== plan.state.recovery.dependency_hash) throw new Error('Installed dependency identity changed since migration.');

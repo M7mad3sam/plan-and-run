@@ -133,8 +133,10 @@ export function readPrivateRegularBytes(file, { errorMessage = 'Private artifact
         }
         throw windowsError(res, `Failed to read private regular file: ${file}`);
       }
-      if (expectedFileId === null) expectedFileId = res.file_id || null;
-      else if (res.file_id && res.file_id !== expectedFileId) {
+      if (expectedFileId === null) {
+        if (!res.file_id) throw Object.assign(new Error(`${errorMessage} (missing file identity)`), { code: 'STAT_FAILED' });
+        expectedFileId = res.file_id;
+      } else if (!res.file_id || res.file_id !== expectedFileId) {
         throw Object.assign(new Error(`${errorMessage} (file identity changed during read)`), { code: 'FILE_CHANGED' });
       }
       const chunk = Buffer.from(res.data_base64 || '', 'base64');

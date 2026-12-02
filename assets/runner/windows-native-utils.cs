@@ -185,6 +185,10 @@ namespace PlanAndRun
         private static extern uint GetFileAttributesW(string lpFileName);
 
         [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+        [return: MarshalAs(UnmanagedType.Bool)]
+        private static extern bool CreateDirectoryW(string lpPathName, IntPtr lpSecurityAttributes);
+
+        [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
         private static extern IntPtr CreateFileW(
             string lpFileName,
             uint dwDesiredAccess,
@@ -514,12 +518,31 @@ namespace PlanAndRun
             }
             else
             {
-                uint attrs = GetFileAttributesW(full);
-                if (attrs != INVALID_FILE_ATTRIBUTES)
+                byte[] sdBytes = BuildOwnerOnlyDirectorySecurity().GetSecurityDescriptorBinaryForm();
+                IntPtr sdPtr = Marshal.AllocHGlobal(sdBytes.Length);
+                IntPtr saPtr = Marshal.AllocHGlobal(Marshal.SizeOf(typeof(SECURITY_ATTRIBUTES)));
+                try
                 {
-                    throw new IOException("EEXIST: directory already exists: " + full);
+                    Marshal.Copy(sdBytes, 0, sdPtr, sdBytes.Length);
+                    Marshal.StructureToPtr(new SECURITY_ATTRIBUTES
+                    {
+                        nLength = Marshal.SizeOf(typeof(SECURITY_ATTRIBUTES)),
+                        lpSecurityDescriptor = sdPtr,
+                        bInheritHandle = false
+                    }, saPtr, false);
+
+                    if (!CreateDirectoryW(full, saPtr))
+                    {
+                        int err = Marshal.GetLastWin32Error();
+                        if (err == 183) throw new IOException("EEXIST: directory already exists: " + full);
+                        throw new Win32Exception(err, "CreateDirectoryW failed for private directory: " + full);
+                    }
                 }
-                Directory.CreateDirectory(full, BuildOwnerOnlyDirectorySecurity());
+                finally
+                {
+                    Marshal.FreeHGlobal(saPtr);
+                    Marshal.FreeHGlobal(sdPtr);
+                }
             }
 
             // Open handle to verify non-reparse directory and enforce owner-only DACL on the same handle.
@@ -747,6 +770,13 @@ namespace PlanAndRun
 
                 if (readBytes)
                 {
+                    if (maxBytes == 0)
+                    {
+                        result["data_base64"] = "";
+                        result["bytes_read"] = 0;
+                        result["eof"] = offset >= fileSize;
+                        return result;
+                    }
                     if (offset > 0)
                     {
                         if (offset >= fileSize)
