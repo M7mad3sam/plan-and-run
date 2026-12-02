@@ -655,17 +655,26 @@ namespace PlanAndRun
         private static Dictionary<string, object> ReadOrVerifyPrivateFile(string filePath, bool readBytes, bool requireOwnerAcl)
         {
             string full = Path.GetFullPath(filePath);
-            IntPtr hFile = CreateFileW(
-                full,
-                (readBytes ? GENERIC_READ : 0) | READ_CONTROL,
-                FILE_SHARE_READ | FILE_SHARE_DELETE,
-                IntPtr.Zero,
-                OPEN_EXISTING,
-                FILE_FLAG_OPEN_REPARSE_POINT,
-                IntPtr.Zero);
+            IntPtr hFile = INVALID_HANDLE_VALUE;
+            int openErr = 0;
+            for (int attempt = 0; attempt < 10; attempt++)
+            {
+                hFile = CreateFileW(
+                    full,
+                    (readBytes ? GENERIC_READ : 0) | READ_CONTROL,
+                    FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                    IntPtr.Zero,
+                    OPEN_EXISTING,
+                    FILE_FLAG_OPEN_REPARSE_POINT,
+                    IntPtr.Zero);
+                if (hFile != INVALID_HANDLE_VALUE) break;
+                openErr = Marshal.GetLastWin32Error();
+                if (openErr != 5 && openErr != 32 && openErr != 303) break;
+                Thread.Sleep(15);
+            }
             if (hFile == INVALID_HANDLE_VALUE)
             {
-                int err = Marshal.GetLastWin32Error();
+                int err = openErr;
                 return new Dictionary<string, object>
                 {
                     { "ok", false },
@@ -1235,10 +1244,22 @@ namespace PlanAndRun
                     }
                     else if (op == "replace_file")
                     {
-                        if (!MoveFileExW(req["from"] as string, req["to"] as string, MOVEFILE_REPLACE_EXISTING))
+                        bool moved = false;
+                        int moveErr = 0;
+                        for (int attempt = 0; attempt < 20; attempt++)
                         {
-                            int err = Marshal.GetLastWin32Error();
-                            response = new Dictionary<string, object> { { "ok", false }, { "code", "WIN32_" + err }, { "message", new Win32Exception(err).Message } };
+                            if (MoveFileExW(req["from"] as string, req["to"] as string, MOVEFILE_REPLACE_EXISTING))
+                            {
+                                moved = true;
+                                break;
+                            }
+                            moveErr = Marshal.GetLastWin32Error();
+                            if (moveErr != 5 && moveErr != 32) break;
+                            Thread.Sleep(15);
+                        }
+                        if (!moved)
+                        {
+                            response = new Dictionary<string, object> { { "ok", false }, { "code", "WIN32_" + moveErr }, { "message", new Win32Exception(moveErr).Message } };
                         }
                         else response = new Dictionary<string, object> { { "ok", true } };
                     }

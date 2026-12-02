@@ -21,7 +21,7 @@ import {
 const hash = bytes => createHash('sha256').update(bytes).digest('hex');
 const sleep = ms => new Promise(resolve => setTimeout(resolve, ms));
 const HASH = /^[a-f0-9]{64}$/;
-const UNSUPPORTED_WINDOWS_COMMANDS = new Set(['launch', 'logs', 'stop']);
+const UNSUPPORTED_WINDOWS_COMMANDS = new Set();
 
 export { quoteWin32Arg, formatWin32CommandLine };
 
@@ -39,14 +39,14 @@ export function preflightPlatformCapabilities({ root, stateDir, command, capabil
   if (isWindowsCommandUnsupported(command)) {
     errors.push({
       kind: 'platform',
-      message: `Command '${command}' (unattended background execution) is not yet enabled on native Windows in Phase 1; use foreground preflight/start/resume/status.`,
+      message: `Command '${command}' is not yet enabled on native Windows.`,
     });
   }
   const unsupportedCapabilities = [...new Set(capabilities.filter(Boolean))];
   if (unsupportedCapabilities.length) {
     errors.push({
       kind: 'platform',
-      message: `Strict acceptance capabilities (${unsupportedCapabilities.join(', ')}) are not yet supported on native Windows in Phase 1; use legacy receipt mode.`,
+      message: `Strict acceptance capabilities (${unsupportedCapabilities.join(', ')}) are not yet supported on native Windows; use legacy receipt mode.`,
     });
   }
   const probeRoot = stateDir && fs.existsSync(stateDir)

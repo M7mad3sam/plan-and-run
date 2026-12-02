@@ -66,10 +66,10 @@ test('runtime fingerprinting includes Windows C# helper assets and detects mutat
   assert.notEqual(after.hash, before.hash);
 });
 
-test('Windows Phase 1 command and strict-capability gating', () => {
-  assert.equal(isWindowsCommandUnsupported('launch', 'win32'), true);
-  assert.equal(isWindowsCommandUnsupported('logs', 'win32'), true);
-  assert.equal(isWindowsCommandUnsupported('stop', 'win32'), true);
+test('Windows Phase 2 command enablement and strict-capability gating', () => {
+  assert.equal(isWindowsCommandUnsupported('launch', 'win32'), false);
+  assert.equal(isWindowsCommandUnsupported('logs', 'win32'), false);
+  assert.equal(isWindowsCommandUnsupported('stop', 'win32'), false);
   assert.equal(isWindowsCommandUnsupported('start', 'win32'), false);
   assert.equal(isWindowsCommandUnsupported('resume', 'win32'), false);
   assert.equal(isWindowsCommandUnsupported('preflight', 'win32'), false);
@@ -324,20 +324,22 @@ test('Windows executable resolution handles PATHEXT, npm .cmd shims, dual finger
   assert.equal(canonicalPath(parsed.cwd), canonicalPath(dir));
 });
 
-test('Windows preflight detects Constrained Language Mode, Add-Type blocks, missing PowerShell, and unsupported Phase 1 capabilities', { skip: !isWin }, t => {
+test('Windows preflight detects Constrained Language Mode, Add-Type blocks, missing PowerShell, and unsupported strict capabilities', { skip: !isWin }, t => {
   const dir = tempDir(t);
 
-  // 1. Live preflight passes for foreground legacy mode.
+  // 1. Live preflight passes for foreground and background legacy mode.
   const ok = preflightPlatformCapabilities({ root: dir, command: 'start', capabilities: [] });
   assert.equal(ok.ok, true);
   assert.equal(ok.checks.job_objects, true);
   assert.equal(ok.checks.job_list_attribute, true);
   assert.equal(ok.checks.filesystem_acl, true);
 
-  // 2. Rejects unsupported Phase 1 background command & strict acceptance capabilities explicitly.
+  const okLaunch = preflightPlatformCapabilities({ root: dir, command: 'launch', capabilities: [] });
+  assert.equal(okLaunch.ok, true);
+
+  // 2. Rejects unsupported strict acceptance capabilities explicitly on launch as well.
   const rejected = preflightPlatformCapabilities({ root: dir, command: 'launch', capabilities: ['npm-checks', 'production-build'] });
   assert.equal(rejected.ok, false);
-  assert.ok(rejected.errors.some(e => /launch.*not yet enabled/i.test(e.message)));
   assert.ok(rejected.errors.some(e => /npm-checks.*production-build/i.test(e.message)));
 
   // 3. Simulated ConstrainedLanguage / AppLocker / missing PowerShell fails closed without bypass.

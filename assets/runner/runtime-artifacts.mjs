@@ -3,6 +3,7 @@ import path from 'node:path';
 import { createHash } from 'node:crypto';
 import { acceptanceArtifacts, verifyAcceptanceArtifacts } from './acceptance-lifecycle.mjs';
 import { verifyAcceptanceEvidenceArtifacts } from './acceptance-adapters.mjs';
+import { canonicalPath } from './platform-fs.mjs';
 
 const hash = bytes => createHash('sha256').update(bytes).digest('hex');
 const HASH = /^[a-f0-9]{64}$/;
@@ -56,7 +57,7 @@ export function runtimeTreeArtifacts(plan, relative) {
     if (!stat) return;
     require(!stat.isSymbolicLink(), 'owned artifact tree contains a symlink');
     if (stat.isDirectory()) {
-      require(fs.realpathSync(file) === file, 'owned artifact directory is not canonical');
+      require(canonicalPath(file) === file, 'owned artifact directory is not canonical');
       files.push({ file: path.relative(plan.root, file), kind: 'directory', mode: stat.mode & 0o777 });
       for (const name of fs.readdirSync(file).sort()) walk(path.join(file, name));
     } else files.push({ ...runtimeArtifact(plan.root, file), kind: 'file' });
