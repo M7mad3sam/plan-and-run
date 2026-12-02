@@ -7,6 +7,7 @@ import { spawn, spawnSync } from 'node:child_process';
 import {
   assertNoSymlinkComponents,
   canonicalPath,
+  enforcePrivateDirectoryPermissions,
   ensurePrivateDirectory,
   openPrivateFileForWrite,
   readPrivateRegularBytes,
@@ -19,7 +20,7 @@ const isWin = process.platform === 'win32';
 
 function tempDir(t, prefix = 'plan-win-fs-') {
   const dir = canonicalPath(fs.mkdtempSync(path.join(os.tmpdir(), prefix)));
-  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 }));
   return dir;
 }
 
@@ -93,6 +94,27 @@ test('Windows reparse-point check rejects NTFS directory junctions and handle ch
     error => error.code === 'REPARSE_POINT' && /parent reparse point|junction/i.test(error.message),
   );
   assert.equal(verifyPrivateFileSecurity(path.join(junction, 'secret.json')).ok, false);
+
+  // EnsurePrivateDir (both non-recursive and recursive via an existing nested directory) and
+  // EnforcePrivateDir must refuse parent NTFS directory junctions without creating/modifying targets.
+  const existingInsideOutside = path.join(outsideTarget, 'existing');
+  fs.mkdirSync(existingInsideOutside, { recursive: true });
+  assert.throws(
+    () => ensurePrivateDirectory(path.join(junction, 'lock-guard'), { recursive: false }),
+    error => error.code === 'REPARSE_POINT' && /reparse point|junction/i.test(error.message),
+  );
+  assert.equal(fs.existsSync(path.join(outsideTarget, 'lock-guard')), false, 'non-recursive ensurePrivateDirectory must not create inside junction target');
+
+  assert.throws(
+    () => ensurePrivateDirectory(path.join(junction, 'existing', 'child'), { recursive: true }),
+    error => error.code === 'REPARSE_POINT' && /reparse point|junction/i.test(error.message),
+  );
+  assert.equal(fs.existsSync(path.join(existingInsideOutside, 'child')), false, 'recursive ensurePrivateDirectory must not create inside junction target');
+
+  assert.throws(
+    () => enforcePrivateDirectoryPermissions(path.join(junction, 'existing')),
+    error => error.code === 'REPARSE_POINT' && /reparse point|junction/i.test(error.message),
+  );
 });
 
 test('Windows chunked readPrivateRegularBytes reads >6.5 MiB private logs cleanly without IPC_BUFFER_OVERFLOW', { skip: !isWin }, t => {
@@ -125,7 +147,11 @@ test('Windows ensurePrivateDirectory({ recursive: false }) is kernel-atomic unde
     // Warm up the Windows utility bridge before the barrier so all racers hit CreateDirectoryW together.
     ensurePrivateDirectory(${JSON.stringify(root)}, { recursive: true });
     fs.writeFileSync(process.argv[1], 'ready');
-    while (!fs.existsSync(${JSON.stringify(goFile)})) {}
+    const barrierDeadline = Date.now() + 60000;
+    while (!fs.existsSync(${JSON.stringify(goFile)})) {
+      if (Date.now() > barrierDeadline) process.exit(2);
+      await new Promise(r => setTimeout(r, 5));
+    }
     try {
       ensurePrivateDirectory(${JSON.stringify(guard)}, { recursive: false });
       console.log('WON');
@@ -153,16 +179,25 @@ test('Windows ensurePrivateDirectory({ recursive: false }) is kernel-atomic unde
     });
   }
 
-  const deadline = Date.now() + 30000;
-  while (readyFiles.some(f => !fs.existsSync(f)) && Date.now() < deadline) {
-    await new Promise(r => setTimeout(r, 25));
-  }
-  assert.ok(readyFiles.every(f => fs.existsSync(f)), 'all racers should warm up before the barrier');
-  fs.writeFileSync(goFile, 'go');
+  try {
+    const deadline = Date.now() + 45000;
+    while (readyFiles.some(f => !fs.existsSync(f)) && Date.now() < deadline) {
+      await new Promise(r => setTimeout(r, 25));
+    }
+    assert.ok(readyFiles.every(f => fs.existsSync(f)), 'all racers should warm up before the barrier');
+    fs.writeFileSync(goFile, 'go');
 
-  const outcomes = await Promise.all(racers.map(r => r.done));
-  const winners = outcomes.filter(o => o.stdout === 'WON');
-  const eexist = outcomes.filter(o => o.stdout === 'ERR:EEXIST');
-  assert.equal(winners.length, 1, `expected exactly 1 winner, got ${JSON.stringify(outcomes)}`);
-  assert.equal(eexist.length, 5, `expected exactly 5 EEXIST losers, got ${JSON.stringify(outcomes)}`);
+    const outcomes = await Promise.all(racers.map(r => r.done));
+    const winners = outcomes.filter(o => o.stdout === 'WON');
+    const eexist = outcomes.filter(o => o.stdout === 'ERR:EEXIST');
+    assert.equal(winners.length, 1, `expected exactly 1 winner, got ${JSON.stringify(outcomes)}`);
+    assert.equal(eexist.length, 5, `expected exactly 5 EEXIST losers, got ${JSON.stringify(outcomes)}`);
+  } finally {
+    for (const r of racers) {
+      if (r.child.exitCode === null && r.child.signalCode === null) {
+        try { r.child.kill(); } catch {}
+      }
+    }
+    await Promise.all(racers.map(r => r.done));
+  }
 });

@@ -489,9 +489,57 @@ namespace PlanAndRun
             return result;
         }
 
+        private static string NormalizeDirectoryPath(string fullPath)
+        {
+            if (string.IsNullOrEmpty(fullPath)) return fullPath;
+            string root = Path.GetPathRoot(fullPath);
+            if (!string.IsNullOrEmpty(root) && string.Equals(fullPath, root, StringComparison.OrdinalIgnoreCase))
+                return fullPath;
+            return fullPath.TrimEnd('\\');
+        }
+
+        private static void AssertDirectoryHandleNotReparse(IntPtr hDir, string expectedFullPath)
+        {
+            BY_HANDLE_FILE_INFORMATION info;
+            if (!GetFileInformationByHandle(hDir, out info))
+                throw new Win32Exception(Marshal.GetLastWin32Error(), "GetFileInformationByHandle failed on private directory.");
+            if ((info.FileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) != 0 || (info.FileAttributes & FILE_ATTRIBUTE_DIRECTORY) == 0)
+                throw new IOException("REPARSE_POINT: Private directory is a reparse point or non-directory: " + expectedFullPath);
+            string finalPath = GetFinalPath(hDir);
+            if (string.IsNullOrEmpty(finalPath))
+                throw new IOException("Could not resolve canonical path from opened directory handle: " + expectedFullPath);
+            string expectedLongPath = GetLongPath(expectedFullPath);
+            if (!string.Equals(NormalizeDirectoryPath(finalPath), NormalizeDirectoryPath(expectedLongPath), StringComparison.OrdinalIgnoreCase))
+                throw new IOException("REPARSE_POINT: Private directory canonical path differs from requested path (parent reparse point/junction): " + expectedFullPath);
+        }
+
+        private static void AssertExistingDirectoryNotReparse(string existingDirPath)
+        {
+            string normalized = NormalizeDirectoryPath(Path.GetFullPath(existingDirPath));
+            IntPtr hDir = CreateFileW(
+                normalized,
+                READ_CONTROL,
+                FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                IntPtr.Zero,
+                OPEN_EXISTING,
+                FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT,
+                IntPtr.Zero);
+            if (hDir == INVALID_HANDLE_VALUE)
+                throw new Win32Exception(Marshal.GetLastWin32Error(), "Failed to open parent directory handle for reparse check: " + normalized);
+            try
+            {
+                AssertDirectoryHandleNotReparse(hDir, normalized);
+            }
+            finally
+            {
+                CloseHandle(hDir);
+            }
+        }
+
         private static void EnsurePrivateDir(string targetPath, bool recursive)
         {
-            string full = Path.GetFullPath(targetPath);
+            string full = NormalizeDirectoryPath(Path.GetFullPath(targetPath));
+            bool createdNonRecursive = false;
             if (recursive)
             {
                 var missing = new Stack<string>();
@@ -502,9 +550,10 @@ namespace PlanAndRun
                     if (attrs != INVALID_FILE_ATTRIBUTES)
                     {
                         if ((attrs & FILE_ATTRIBUTE_REPARSE_POINT) != 0)
-                            throw new IOException("Private directory ancestry contains a reparse point: " + cur);
+                            throw new IOException("REPARSE_POINT: Private directory ancestry contains a reparse point: " + cur);
                         if ((attrs & FILE_ATTRIBUTE_DIRECTORY) == 0)
                             throw new IOException("Private directory parent is not a directory: " + cur);
+                        AssertExistingDirectoryNotReparse(cur);
                         break;
                     }
                     missing.Push(cur);
@@ -518,6 +567,11 @@ namespace PlanAndRun
             }
             else
             {
+                string parent = Path.GetDirectoryName(full);
+                if (!string.IsNullOrEmpty(parent))
+                {
+                    AssertExistingDirectoryNotReparse(parent);
+                }
                 byte[] sdBytes = BuildOwnerOnlyDirectorySecurity().GetSecurityDescriptorBinaryForm();
                 IntPtr sdPtr = Marshal.AllocHGlobal(sdBytes.Length);
                 IntPtr saPtr = Marshal.AllocHGlobal(Marshal.SizeOf(typeof(SECURITY_ATTRIBUTES)));
@@ -537,6 +591,7 @@ namespace PlanAndRun
                         if (err == 183) throw new IOException("EEXIST: directory already exists: " + full);
                         throw new Win32Exception(err, "CreateDirectoryW failed for private directory: " + full);
                     }
+                    createdNonRecursive = true;
                 }
                 finally
                 {
@@ -545,7 +600,7 @@ namespace PlanAndRun
                 }
             }
 
-            // Open handle to verify non-reparse directory and enforce owner-only DACL on the same handle.
+            // Open handle to verify non-reparse directory (including parent ancestry) and enforce owner-only DACL on the same handle.
             IntPtr hDir = CreateFileW(
                 full,
                 READ_CONTROL | WRITE_DAC,
@@ -556,24 +611,32 @@ namespace PlanAndRun
                 IntPtr.Zero);
             if (hDir == INVALID_HANDLE_VALUE)
                 throw new Win32Exception(Marshal.GetLastWin32Error(), "Failed to open created private directory handle.");
+            bool verifiedDir = false;
             try
             {
-                BY_HANDLE_FILE_INFORMATION info;
-                if (!GetFileInformationByHandle(hDir, out info))
-                    throw new Win32Exception(Marshal.GetLastWin32Error(), "GetFileInformationByHandle failed on private directory.");
-                if ((info.FileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) != 0 || (info.FileAttributes & FILE_ATTRIBUTE_DIRECTORY) == 0)
-                    throw new IOException("Private directory is a reparse point or non-directory.");
+                AssertDirectoryHandleNotReparse(hDir, full);
+                verifiedDir = true;
                 ApplyOwnerOnlyDaclToHandle(hDir, true);
+            }
+            catch
+            {
+                CloseHandle(hDir);
+                hDir = INVALID_HANDLE_VALUE;
+                if (createdNonRecursive && verifiedDir)
+                {
+                    try { Directory.Delete(full, false); } catch { }
+                }
+                throw;
             }
             finally
             {
-                CloseHandle(hDir);
+                if (hDir != INVALID_HANDLE_VALUE) CloseHandle(hDir);
             }
         }
 
         private static void EnforcePrivateDir(string targetPath)
         {
-            string full = Path.GetFullPath(targetPath);
+            string full = NormalizeDirectoryPath(Path.GetFullPath(targetPath));
             IntPtr hDir = CreateFileW(
                 full,
                 READ_CONTROL | WRITE_DAC,
@@ -586,11 +649,7 @@ namespace PlanAndRun
                 throw new Win32Exception(Marshal.GetLastWin32Error(), "Failed to open private directory handle.");
             try
             {
-                BY_HANDLE_FILE_INFORMATION info;
-                if (!GetFileInformationByHandle(hDir, out info))
-                    throw new Win32Exception(Marshal.GetLastWin32Error(), "GetFileInformationByHandle failed.");
-                if ((info.FileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) != 0 || (info.FileAttributes & FILE_ATTRIBUTE_DIRECTORY) == 0)
-                    throw new IOException("Private directory is a reparse point or non-directory.");
+                AssertDirectoryHandleNotReparse(hDir, full);
                 ApplyOwnerOnlyDaclToHandle(hDir, true);
             }
             finally
@@ -1378,7 +1437,11 @@ namespace PlanAndRun
                 }
                 catch (Exception ex)
                 {
-                    string code = ex.Message != null && ex.Message.StartsWith("EEXIST:") ? "EEXIST" : "HOST_ERROR";
+                    string code = ex.Message != null && ex.Message.StartsWith("EEXIST:")
+                        ? "EEXIST"
+                        : ex.Message != null && ex.Message.StartsWith("REPARSE_POINT:")
+                            ? "REPARSE_POINT"
+                            : "HOST_ERROR";
                     response = new Dictionary<string, object> { { "ok", false }, { "code", code }, { "message", ex.Message } };
                 }
                 response["protocol"] = PROTOCOL_VERSION;

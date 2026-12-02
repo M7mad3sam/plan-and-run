@@ -47,7 +47,7 @@ function exists(pid) {
 }
 function leaderAlive(pid, expectedIdentity = null) {
   if (!Number.isSafeInteger(pid) || pid < 1) return false;
-  if (process.platform === 'win32' && hashPattern.test(expectedIdentity || '')) {
+  if (process.platform === 'win32') {
     const status = inspectSavedProcessOwnership(pid, expectedIdentity);
     return status === 'live-owned' || status === 'unresolved';
   }
