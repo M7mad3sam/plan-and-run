@@ -199,7 +199,10 @@ function acquireLock(plan, ownSession) {
     const file = path.join(plan.stateDir, 'runner.lock');
     if (fs.existsSync(file)) {
       const owner = readJson(file);
-      if (owner.hostname !== os.hostname() || !Number.isInteger(owner.pid) || !owner.token) throw new Error(`Unrecognized lock; inspect ${file}`);
+      if (owner.hostname !== os.hostname() || !Number.isSafeInteger(owner.pid) || owner.pid <= 1 || !owner.token
+          || (owner.worker_pid !== null && owner.worker_pid !== undefined && (!Number.isSafeInteger(owner.worker_pid) || owner.worker_pid <= 1))) {
+        throw new Error(`Unrecognized lock; inspect ${file}`);
+      }
       if (isLockOwnerOrWorkerActive(owner)) throw new Error(`Another runner or its worker is still active (runner ${owner.pid}, worker ${owner.worker_pid || 'none'}).`);
       fs.unlinkSync(file);
     }
@@ -660,7 +663,13 @@ async function execute(argv, lifecycle = {}) {
     const result = await preflightRange({manifest:plan.manifest,state:plan.state,options,requirements,
       isManual: step => step.manual,
       verifyCompleted: step => verifyCompleted(plan, step),
-      capabilityProbe: request => { const probe=preflightAcceptanceCapabilities({root:plan.root,...request}); if (probe?.passed===false || probe?.ready===false || probe?.blockers?.length) throw new Error(`Fixed capability preflight failed: ${(probe.blockers || []).join('; ')}`); return {...probe,ready:true}; },
+      capabilityProbe: request => {
+        if (process.platform === 'win32') {
+          const names = [...new Set((request.gates || []).map(gate => gate.capability).filter(Boolean))].join(', ');
+          throw new Error(`Strict acceptance capabilities (${names || 'strict'}) are not yet supported on native Windows; use legacy receipt mode.`);
+        }
+        const probe=preflightAcceptanceCapabilities({root:plan.root,...request}); if (probe?.passed===false || probe?.ready===false || probe?.blockers?.length) throw new Error(`Fixed capability preflight failed: ${(probe.blockers || []).join('; ')}`); return {...probe,ready:true};
+      },
       authProbe: () => probeLocalAuthentication({codexBin:options.codexBin,profile:options.profile,root:plan.root})});
     const version=process.versions.node.split('.').map(Number);
     if (!isSupportedRuntimePlatform() || version[0]<22 || version[0]===22 && version[1]<13) { result.errors.push({kind:'runtime',message:'Requires macOS, Linux, or Windows and Node.js 22.13 or later.'}); result.ready=false; }

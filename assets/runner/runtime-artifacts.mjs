@@ -3,7 +3,7 @@ import path from 'node:path';
 import { createHash } from 'node:crypto';
 import { acceptanceArtifacts, verifyAcceptanceArtifacts } from './acceptance-lifecycle.mjs';
 import { verifyAcceptanceEvidenceArtifacts } from './acceptance-adapters.mjs';
-import { canonicalPath } from './platform-fs.mjs';
+import { assertNoSymlinkComponents, canonicalPath } from './platform-fs.mjs';
 
 const hash = bytes => createHash('sha256').update(bytes).digest('hex');
 const HASH = /^[a-f0-9]{64}$/;
@@ -11,14 +11,17 @@ const require = (condition, message) => { if (!condition) throw new Error(`Runti
 const same = (a, b) => JSON.stringify(a) === JSON.stringify(b);
 
 export function runtimeArtifact(root, value) {
-  require(typeof value === 'string' && value.length > 0 && !value.includes('\\') && !value.includes('\0'), 'invalid artifact path');
-  const file = path.resolve(root, value), relative = path.relative(root, file);
-  require(relative && !relative.startsWith('..') && !value.split('/').includes('..'), 'artifact escapes repository');
-  let current = root;
-  for (const part of relative.split(path.sep)) {
-    current = path.join(current, part);
-    require(!fs.lstatSync(current, { throwIfNoEntry: false })?.isSymbolicLink(), 'artifact symlink is forbidden');
-  }
+  require(typeof value === 'string' && value.length > 0 && !value.includes('\0')
+    && (process.platform === 'win32' || !value.includes('\\')), 'invalid artifact path');
+  const canonicalRoot = process.platform === 'win32' ? canonicalPath(root) : root;
+  const resolved = path.resolve(root, value);
+  const file = process.platform === 'win32' && resolved.startsWith(root + path.sep)
+    ? path.join(canonicalRoot, path.relative(root, resolved))
+    : path.resolve(canonicalRoot, value);
+  const relative = path.relative(canonicalRoot, file);
+  require(relative && !relative.startsWith('..') && !path.isAbsolute(relative)
+    && !value.split(/[\\/]/).includes('..'), 'artifact escapes repository');
+  assertNoSymlinkComponents(canonicalRoot, file, { onSymlink: () => require(false, 'artifact symlink is forbidden') });
   const stat = fs.lstatSync(file, { throwIfNoEntry: false });
   require(stat?.isFile() && stat.nlink === 1, `missing or linked artifact: ${relative}`);
   return { file: relative, sha256: hash(fs.readFileSync(file)), mode: stat.mode & 0o777 };

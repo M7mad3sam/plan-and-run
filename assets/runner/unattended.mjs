@@ -31,7 +31,7 @@ export function writeCommandReport(plan,kind,body) {
   writePrivateFileExclusive(file.replace(/\.json$/,'.txt'),`${plan.manifest.plan_id}: ${kind}\n${JSON.stringify(report,null,2)}\n`);
   return report;
 }
-const executionOptions = options => Object.fromEntries(Object.entries({...options,command:'resume'}).filter(([key])=>!['json','session'].includes(key)).sort(([a],[b])=>a.localeCompare(b)));
+const executionOptions = (options, root) => Object.fromEntries(Object.entries({...options,command:'resume',...(root?{repo:root}:{})}).filter(([key])=>!['json','session'].includes(key)).sort(([a],[b])=>a.localeCompare(b)));
 export function startupIdentity(plan,runtime,options,selected,readiness=null) {
   const source=snapshotSource(plan.root);
   const bindingFiles=runtime.files.map(([file,sha256])=>({file:path.resolve(runtime.directory,file),sha256}));
@@ -39,7 +39,7 @@ export function startupIdentity(plan,runtime,options,selected,readiness=null) {
   return {plan_id:plan.manifest.plan_id,root:plan.root,plan_hash:plan.planHash,runtime_hash:runtime.hash,policy_hash:plan.recoveryPolicy.hash,
     source_sha256:source.sha256,dependencies_sha256:snapshotDependencies(plan.root).sha256,
     state_sha256:fs.existsSync(plan.stateFile)?fileHash(plan.stateFile):null,
-    options:executionOptions(options),selected,preflight:readiness,binding_files:bindingFiles};
+    options:executionOptions(options,plan.root),selected,preflight:readiness,binding_files:bindingFiles};
 }
 export function assertStartupIdentity(plan,runtime,options,expected,readiness) {
   const current=startupIdentity(plan,runtime,options,expected.selected,readiness);

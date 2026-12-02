@@ -259,7 +259,6 @@ export async function runBackgroundChild(sessionFile) {
   const controller = new AbortController();
   let requestId, ready = false, stopped = false, controlError, wake, wakeError, wakeStartupCleanup = true;
   s.pid = process.pid; s.process_identity = backgroundProcessIdentity(process.pid);
-  if (process.platform === 'win32' && !s.process_identity) throw new Error('Could not establish background controller process birth identity.');
   s.phase = 'starting'; atomic(p.file, s);
   const stop = () => { stopped = true; controller.abort(); };
   const ignoreHup = () => {};
@@ -277,6 +276,7 @@ export async function runBackgroundChild(sessionFile) {
   }, 25);
   let code = 1, accepted = false, cleanupVerified = false, summary = {}, error;
   try {
+    if (process.platform === 'win32' && !s.process_identity) throw new Error('Could not establish background controller process birth identity.');
     if (digest(contained(s.root, s.module_file)) !== s.module_sha256) throw new Error('Reviewed background entry changed.');
     validateBinding(s.identity);
     const module = await import(pathToFileURL(s.module_file).href);

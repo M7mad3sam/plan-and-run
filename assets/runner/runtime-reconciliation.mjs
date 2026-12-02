@@ -59,7 +59,9 @@ export function assertRuntimeIdle(plan, runtime) {
     if (fs.existsSync(file) && directory !== plan.stateDir) {
       const owner = json(repositoryFile(plan.root, file));
       if (owner.runtime_directory && owner.runtime_directory !== runtime.directory) continue;
-      require(owner.hostname === os.hostname() && Number.isInteger(owner.pid) && owner.pid > 0 && typeof owner.token === 'string', `unrecognized runner lock: ${file}`);
+      require(owner.hostname === os.hostname() && Number.isSafeInteger(owner.pid) && owner.pid > 1 && typeof owner.token === 'string'
+        && (owner.worker_pid === null || owner.worker_pid === undefined || (Number.isSafeInteger(owner.worker_pid) && owner.worker_pid > 1)),
+      `unrecognized runner lock: ${file}`);
       require(!isLockOwnerOrWorkerActive(owner), `another runner or worker may use this runtime: ${file}`);
     }
     // Controllers may own a runtime before its plan lock or state exists.

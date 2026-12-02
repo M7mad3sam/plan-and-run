@@ -201,6 +201,13 @@ namespace PlanAndRun
         [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
         private static extern uint GetFinalPathNameByHandleW(IntPtr hFile, StringBuilder lpszFilePath, uint cchFilePath, uint dwFlags);
 
+        [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+        private static extern uint GetLongPathNameW(string lpszShortPath, StringBuilder lpszLongPath, uint cchBuffer);
+
+        [DllImport("kernel32.dll", SetLastError = true)]
+        [return: MarshalAs(UnmanagedType.Bool)]
+        private static extern bool SetFilePointerEx(IntPtr hFile, long liDistanceToMove, out long lpNewFilePointer, uint dwMoveMethod);
+
         [DllImport("kernel32.dll", SetLastError = true)]
         [return: MarshalAs(UnmanagedType.Bool)]
         private static extern bool ReadFile(IntPtr hFile, byte[] lpBuffer, uint nNumberOfBytesToRead, out uint lpNumberOfBytesRead, IntPtr lpOverlapped);
@@ -652,8 +659,19 @@ namespace PlanAndRun
             }
         }
 
-        private static Dictionary<string, object> ReadOrVerifyPrivateFile(string filePath, bool readBytes, bool requireOwnerAcl)
+        private static string GetLongPath(string fullPath)
         {
+            var sb = new StringBuilder(32768);
+            uint len = GetLongPathNameW(fullPath, sb, (uint)sb.Capacity);
+            if (len == 0 || len >= sb.Capacity) return fullPath;
+            return sb.ToString(0, (int)len);
+        }
+
+        private static Dictionary<string, object> ReadOrVerifyPrivateFile(string filePath, bool readBytes, bool requireOwnerAcl, long offset = 0, int maxBytes = -1)
+        {
+            if (offset < 0)
+                return new Dictionary<string, object> { { "ok", false }, { "code", "EINVAL" }, { "message", "Read offset must be non-negative." } };
+
             string full = Path.GetFullPath(filePath);
             IntPtr hFile = INVALID_HANDLE_VALUE;
             int openErr = 0;
@@ -702,15 +720,26 @@ namespace PlanAndRun
                 if (string.IsNullOrEmpty(finalPath))
                     return new Dictionary<string, object> { { "ok", false }, { "code", "FINAL_PATH_FAILED" }, { "message", "Could not resolve canonical path from opened handle." } };
 
+                // Verify the opened handle's canonical path matches the non-reparse full path
+                // (expanding 8.3 short names without following symlinks/junctions). This catches
+                // parent NTFS directory junctions even when callers skip a separate ancestry walk.
+                string expectedLongPath = GetLongPath(full);
+                if (!string.Equals(finalPath, expectedLongPath, StringComparison.OrdinalIgnoreCase))
+                    return new Dictionary<string, object> { { "ok", false }, { "code", "REPARSE_POINT" }, { "message", "Private artifact canonical path differs from requested path (parent reparse point/junction)." } };
+
                 string aclReason;
                 bool aclOk = VerifyHandleOwnerOnlyAcl(hFile, out aclReason);
                 if (requireOwnerAcl && !aclOk)
                     return new Dictionary<string, object> { { "ok", false }, { "code", "INSECURE_ACL" }, { "message", "Private artifact failed owner-only NTFS ACL verification: " + aclReason } };
 
+                long fileSize = ((long)info.FileSizeHigh << 32) | info.FileSizeLow;
+                string fileId = string.Format("{0:x8}:{1:x8}:{2:x8}", info.VolumeSerialNumber, info.FileIndexHigh, info.FileIndexLow);
                 var result = new Dictionary<string, object>
                 {
                     { "ok", true },
                     { "final_path", finalPath },
+                    { "file_id", fileId },
+                    { "file_size", fileSize },
                     { "nlink", (int)info.NumberOfLinks },
                     { "acl_private", aclOk },
                     { "acl_reason", aclReason }
@@ -718,21 +747,45 @@ namespace PlanAndRun
 
                 if (readBytes)
                 {
+                    if (offset > 0)
+                    {
+                        if (offset >= fileSize)
+                        {
+                            result["data_base64"] = "";
+                            result["bytes_read"] = 0;
+                            result["eof"] = true;
+                            return result;
+                        }
+                        long newPos;
+                        if (!SetFilePointerEx(hFile, offset, out newPos, 0))
+                        {
+                            int err = Marshal.GetLastWin32Error();
+                            return new Dictionary<string, object> { { "ok", false }, { "code", "EIO" }, { "win32_error", err }, { "message", new Win32Exception(err).Message } };
+                        }
+                    }
+
                     using (var ms = new MemoryStream())
                     {
                         byte[] buf = new byte[65536];
-                        while (true)
+                        int remaining = maxBytes > 0 ? maxBytes : int.MaxValue;
+                        bool hitEof = false;
+                        while (remaining > 0)
                         {
+                            uint toRead = (uint)Math.Min(buf.Length, remaining);
                             uint n;
-                            if (!ReadFile(hFile, buf, (uint)buf.Length, out n, IntPtr.Zero))
+                            if (!ReadFile(hFile, buf, toRead, out n, IntPtr.Zero))
                             {
                                 int err = Marshal.GetLastWin32Error();
                                 return new Dictionary<string, object> { { "ok", false }, { "code", "EIO" }, { "win32_error", err }, { "message", new Win32Exception(err).Message } };
                             }
-                            if (n == 0) break;
+                            if (n == 0) { hitEof = true; break; }
                             ms.Write(buf, 0, (int)n);
+                            if (maxBytes > 0) remaining -= (int)n;
                         }
-                        result["data_base64"] = Convert.ToBase64String(ms.ToArray());
+                        byte[] data = ms.ToArray();
+                        result["data_base64"] = Convert.ToBase64String(data);
+                        result["bytes_read"] = data.Length;
+                        result["eof"] = hitEof || (offset + data.Length >= fileSize);
                     }
                 }
                 return result;
@@ -1266,7 +1319,9 @@ namespace PlanAndRun
                     else if (op == "read_private_file")
                     {
                         bool requireAcl = !req.ContainsKey("require_acl") || Convert.ToBoolean(req["require_acl"]);
-                        response = ReadOrVerifyPrivateFile(req["path"] as string, true, requireAcl);
+                        long offset = req.ContainsKey("offset") ? Convert.ToInt64(req["offset"]) : 0;
+                        int maxBytes = req.ContainsKey("max_bytes") ? Convert.ToInt32(req["max_bytes"]) : -1;
+                        response = ReadOrVerifyPrivateFile(req["path"] as string, true, requireAcl, offset, maxBytes);
                     }
                     else if (op == "verify_private_file")
                     {

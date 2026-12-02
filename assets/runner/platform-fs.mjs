@@ -115,14 +115,34 @@ export function isPrivateFileMode(stat, file = null) {
 
 export function readPrivateRegularBytes(file, { errorMessage = 'Private artifacts must be regular files, not links.', requireAcl = true } = {}) {
   if (process.platform === 'win32') {
-    const res = callWindowsUtilitySync({ op: 'read_private_file', path: file, require_acl: requireAcl });
-    if (!res.ok) {
-      if (['REPARSE_POINT', 'NOT_REGULAR_FILE', 'HARD_LINK', 'INSECURE_ACL'].includes(res.code)) {
-        throw Object.assign(new Error(`${errorMessage} (${res.message || res.code})`), { code: res.code });
+    const CHUNK_BYTES = 2 * 1024 * 1024;
+    const chunks = [];
+    let offset = 0;
+    let expectedFileId = null;
+    while (true) {
+      const res = callWindowsUtilitySync({
+        op: 'read_private_file',
+        path: file,
+        require_acl: requireAcl,
+        offset,
+        max_bytes: CHUNK_BYTES,
+      });
+      if (!res.ok) {
+        if (['REPARSE_POINT', 'NOT_REGULAR_FILE', 'HARD_LINK', 'INSECURE_ACL'].includes(res.code)) {
+          throw Object.assign(new Error(`${errorMessage} (${res.message || res.code})`), { code: res.code });
+        }
+        throw windowsError(res, `Failed to read private regular file: ${file}`);
       }
-      throw windowsError(res, `Failed to read private regular file: ${file}`);
+      if (expectedFileId === null) expectedFileId = res.file_id || null;
+      else if (res.file_id && res.file_id !== expectedFileId) {
+        throw Object.assign(new Error(`${errorMessage} (file identity changed during read)`), { code: 'FILE_CHANGED' });
+      }
+      const chunk = Buffer.from(res.data_base64 || '', 'base64');
+      if (chunk.length > 0) chunks.push(chunk);
+      offset += chunk.length;
+      if (res.eof || chunk.length === 0) break;
     }
-    return Buffer.from(res.data_base64 || '', 'base64');
+    return chunks.length === 1 ? chunks[0] : Buffer.concat(chunks);
   }
   const fd = fs.openSync(file, fs.constants.O_RDONLY | (fs.constants.O_NOFOLLOW || 0));
   try {

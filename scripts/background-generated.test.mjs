@@ -44,7 +44,7 @@ let input='';process.stdin.setEncoding('utf8');process.stdin.on('data',s=>input+
 
 function command(f, args, options = {}) {
   const result = spawnSync(process.execPath, [f.wrapper, ...args, '--codex-bin', f.fake, '--progress-seconds', '0'], {
-    cwd: f.container, env: f.env, encoding: 'utf8', timeout: 25000, ...options,
+    cwd: f.container, env: f.env, encoding: 'utf8', timeout: process.platform === 'win32' ? 45000 : 25000, ...options,
   });
   if (result.error) throw result.error;
   return result;

@@ -12,10 +12,11 @@ import {
   latestBackground,
   stopBackground,
 } from './background-control.mjs';
-import { inspectBackgroundOwnership } from './background-ownership.mjs';
+import { inspectBackgroundOwnership, publishBackgroundSession } from './background-ownership.mjs';
 import { verifyUnattendedCleanup } from './unattended-cleanup.mjs';
+import { runtimeArtifact } from './runtime-artifacts.mjs';
 import { canonicalPath, ensurePrivateDirectory, verifyPrivateFileSecurity, writePrivateFileExclusive } from './platform-fs.mjs';
-import { isProcessAlive, queryProcessIdentity } from './platform-process.mjs';
+import { inspectSavedProcessOwnership, isProcessAlive, queryProcessIdentity } from './platform-process.mjs';
 
 const isWin = process.platform === 'win32';
 const ownDir = path.dirname(fileURLToPath(import.meta.url));
@@ -295,6 +296,7 @@ test('Windows background launch -> live logs -> status -> completion enforces NT
   // Reading logs while the background child is actively writing raw.log must succeed (FILE_SHARE_WRITE).
   const liveLogs = f.runCli(['logs', '--session', id]);
   assert.equal(liveLogs.status, 0, liveLogs.stderr);
+  assert.match(liveLogs.stdout, /Starting package 01/);
   assert.equal(liveLogs.stdout.includes('sk-win-bg-secret-999999999999'), false);
 
   const finalResult = await until(() => {
@@ -361,7 +363,8 @@ test('Windows cooperative stop terminates active Job Object worker and grandchil
   }, 'saved worker thread_id');
   const gcPid = Number(fs.readFileSync(f.grandchildPidFile, 'utf8').trim());
   assert.ok(Number.isInteger(gcPid) && gcPid > 0);
-  assert.equal(isProcessAlive(gcPid), true, 'grandchild should be alive before cooperative stop');
+  const gcIdentity = queryProcessIdentity(gcPid);
+  assert.match(gcIdentity || '', /^[a-f0-9]{64}$/, 'grandchild should have a verifiable Win32 birth identity before cooperative stop');
 
   // Duplicate launch while active must be refused by background admission without starting a second worker.
   const duplicate = f.runCli(['launch', '--step', '01', '--json']);
@@ -376,7 +379,8 @@ test('Windows cooperative stop terminates active Job Object worker and grandchil
   assert.equal(stopped.phase, 'interrupted');
   assert.equal(stopped.cleanup_verified, true);
   assert.equal(stopped.leader_exit_verified, true);
-  assert.equal(isProcessAlive(gcPid), false, 'grandchild must be terminated when background controller cooperatively stops');
+  const gcAfter = inspectSavedProcessOwnership(gcPid, gcIdentity);
+  assert.ok(['absent', 'reused-pid'].includes(gcAfter), `grandchild must be terminated after cooperative stop (got ${gcAfter})`);
   assert.equal(fs.existsSync(path.join(f.stateDir, 'runner.lock')), false, 'runner.lock must be released after cooperative stop');
   assert.equal(fs.readFileSync(path.join(f.root, 'partial.txt'), 'utf8'), 'retained windows partial work\n');
 
@@ -466,6 +470,7 @@ test('Windows background admission handles PID reuse via birth identity, refuses
   writePrivateFileExclusive(path.join(sessionDir, 'result.txt'), 'failed synthetic fixture\n');
 
   assert.throws(() => inspectBackgroundOwnership({ root: f.root, stateDir: f.stateDir, planId: f.slug }), /historical identity is unavailable/);
+  await assert.rejects(stopBackground(sessionFile, { timeoutMs: 300 }), /leader exit remains unverified/);
 
   // Case C: Terminal session whose historical process_identity differs from the currently live PID (Windows PID reuse)
   // passes read-only admission and stopBackground leader-exit verification without signaling.
@@ -624,4 +629,101 @@ test('Windows verifyUnattendedCleanup checks host journal process_identity for a
   // 4. Live PID with missing process_identity fails closed.
   writeJournal({ pid: process.pid, pgid: process.pid, id, helper, process_identity: null });
   assert.throws(() => verifyUnattendedCleanup(basePlan), /UNATTENDED_CLEANUP_UNVERIFIED|still present/i);
+});
+
+test('Windows publishBackgroundSession refuses malformed runner.lock worker_pid instead of failing open', { skip: !isWin }, t => {
+  const f = createFixture(t, { slug: 'win-lock-malformed' });
+  ensurePrivateDirectory(f.stateDir);
+  const lockFile = path.join(f.stateDir, 'runner.lock');
+  for (const badWorkerPid of [-1, 0, 1, '1234', {}]) {
+    if (fs.existsSync(lockFile)) fs.unlinkSync(lockFile);
+    writePrivateFileExclusive(lockFile, JSON.stringify({
+      hostname: os.hostname(),
+      pid: 2146000999,
+      process_identity: 'a'.repeat(64),
+      worker_pid: badWorkerPid,
+      token: randomUUID(),
+    }));
+    let published = false;
+    assert.throws(
+      () => publishBackgroundSession({ root: f.root, stateDir: f.stateDir, planId: f.slug }, () => { published = true; }),
+      /runner lock worker ownership is malformed/i,
+      `malformed worker_pid ${JSON.stringify(badWorkerPid)} must fail closed`,
+    );
+    assert.equal(published, false);
+  }
+});
+
+test('Windows direct launch without --repo from a non-canonical lowercase-drive cwd passes assertStartupIdentity', { skip: !isWin }, async t => {
+  const f = createFixture(t, { slug: 'win-cwd-launch', workerConfig: { waitMs: 20 } });
+  const localRun = path.join(f.root, `docs/implementation-plans/${f.slug}/runner/run.mjs`);
+  // Construct a non-canonical cwd with lowercase drive letter (e.g. c:\... instead of C:\...).
+  const lowerDriveCwd = f.root[0].toLowerCase() + f.root.slice(1);
+  assert.notEqual(lowerDriveCwd, f.root);
+
+  const launchRes = spawnSync(
+    process.execPath,
+    [localRun, 'launch', '--step', '01', '--manifest', f.manifestRel, '--codex-bin', f.fakeBin, '--progress-seconds', '0', '--json'],
+    { cwd: lowerDriveCwd, env: f.env, encoding: 'utf8', timeout: 45000, windowsHide: true },
+  );
+  assert.equal(launchRes.status, 0, launchRes.stdout + '\n' + launchRes.stderr);
+  const launched = JSON.parse(launchRes.stdout);
+  assert.equal(launched.launched, true);
+
+  const report = await until(() => {
+    const file = path.join(f.sessionsDir, launched.id, 'result.json');
+    return fs.existsSync(file) ? readJson(file) : null;
+  }, 'lowercase-drive cwd background completion');
+  assert.equal(report.phase, 'completed');
+  assert.equal(report.accepted, true);
+});
+
+test('Windows runtime-prepare and runtime-apply succeed with host-checks artifacts and sibling plan state, while runtimeArtifact rejects junctions', { skip: !isWin }, t => {
+  const f = createFixture(t, { slug: 'win-runtime-upgrade', workerConfig: { waitMs: 20 } });
+  // Run step 01 once so state.json exists with pinned runtime_hash.
+  const startRes = f.runCli(['start', '--step', '01']);
+  assert.equal(startRes.status, 0, startRes.stdout + '\n' + startRes.stderr);
+
+  // Add a host-checks file and a sibling plan state.json under .codex-plan-runner/ to exercise runtimeArtifact() on Windows paths.
+  const hostChecksDir = path.join(f.stateDir, 'host-checks');
+  ensurePrivateDirectory(hostChecksDir);
+  writePrivateFileExclusive(path.join(hostChecksDir, 'note.log'), 'historical host check log\n');
+
+  const siblingDir = path.join(f.root, '.codex-plan-runner', 'sibling-plan');
+  ensurePrivateDirectory(siblingDir);
+  writePrivateFileExclusive(path.join(siblingDir, 'state.json'), JSON.stringify({
+    schema_version: 1,
+    plan_id: 'sibling-plan',
+    root: f.root,
+    plan_hash: 'f'.repeat(64),
+    steps: {},
+  }, null, 2) + '\n');
+
+  // Verify runtimeArtifact rejects NTFS directory junctions.
+  const externalDir = path.join(f.container, 'runtime-outside');
+  fs.mkdirSync(externalDir, { recursive: true });
+  fs.writeFileSync(path.join(externalDir, 'x.txt'), 'outside');
+  const junction = path.join(f.stateDir, 'junction-art');
+  fs.symlinkSync(externalDir, junction, 'junction');
+  try {
+    assert.throws(() => runtimeArtifact(f.root, path.join(junction, 'x.txt')), /symlink/i);
+  } finally {
+    fs.rmdirSync(junction);
+  }
+
+  // Mutate the copied runtime slightly and commit a review note inside repo, then run runtime-prepare + runtime-apply.
+  const copiedRuntimeFile = path.join(f.root, `docs/implementation-plans/${f.slug}/runner/protocol.mjs`);
+  fs.appendFileSync(copiedRuntimeFile, '\n// reviewed upgrade marker\n');
+  const reviewNoteRel = `docs/implementation-plans/${f.slug}/upgrade-note.md`;
+  fs.writeFileSync(path.join(f.root, reviewNoteRel), '# Reviewed runtime upgrade\nChecked Windows Phase 2 runtime update.\n');
+
+  const prep = f.runCli(['runtime-prepare', '--runtime-review-note', reviewNoteRel]);
+  assert.equal(prep.status, 0, prep.stdout + '\n' + prep.stderr);
+  const proposalMatch = prep.stdout.match(/Runtime upgrade proposal: (.+)/);
+  const shaMatch = prep.stdout.match(/Proposal SHA-256: ([a-f0-9]{64})/);
+  assert.ok(proposalMatch && shaMatch, `missing proposal metadata:\n${prep.stdout}`);
+
+  const applied = f.runCli(['runtime-apply', '--proposal', proposalMatch[1].trim(), '--proposal-sha256', shaMatch[1].trim()]);
+  assert.equal(applied.status, 0, applied.stdout + '\n' + applied.stderr);
+  assert.match(applied.stdout, /Runtime upgrade reconciled/);
 });

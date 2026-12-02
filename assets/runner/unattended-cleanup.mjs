@@ -18,7 +18,7 @@ function require(value, message) {
   if (!value) throw Object.assign(new Error(`Unattended cleanup unverified: ${message}`), { code: 'UNATTENDED_CLEANUP_UNVERIFIED' });
 }
 function statePath(plan, value) {
-  require(typeof value === 'string' && value.length > 0 && !value.includes('\0') && !value.split(path.sep).includes('..'), 'invalid journal path');
+  require(typeof value === 'string' && value.length > 0 && !value.includes('\0') && !value.split(/[\\/]/).includes('..'), 'invalid journal path');
   const full = path.isAbsolute(value) ? value : path.resolve(plan.root, value);
   require(full.startsWith(plan.stateDir + path.sep), 'journal or data path escapes this plan state');
   return assertNoSymlinkComponents(plan.root, full, {

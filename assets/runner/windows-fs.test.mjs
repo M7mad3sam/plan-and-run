@@ -8,6 +8,7 @@ import {
   assertNoSymlinkComponents,
   canonicalPath,
   ensurePrivateDirectory,
+  openPrivateFileForWrite,
   readPrivateRegularBytes,
   verifyPrivateFileSecurity,
   writeAtomicPrivateFile,
@@ -82,4 +83,33 @@ test('Windows reparse-point check rejects NTFS directory junctions and handle ch
   writePrivateFileExclusive(original, '{"ok":true}\n');
   fs.linkSync(original, hardlink);
   assert.throws(() => readPrivateRegularBytes(original), /hard-linked|nlink/i);
+
+  // Direct readPrivateRegularBytes through a parent NTFS directory junction must fail closed
+  // via GetFinalPathNameByHandleW vs GetLongPathNameW even without a prior ancestry check.
+  const targetPrivateFile = path.join(outsideTarget, 'secret.json');
+  writePrivateFileExclusive(targetPrivateFile, '{"outside":true}\n');
+  assert.throws(
+    () => readPrivateRegularBytes(path.join(junction, 'secret.json')),
+    error => error.code === 'REPARSE_POINT' && /parent reparse point|junction/i.test(error.message),
+  );
+  assert.equal(verifyPrivateFileSecurity(path.join(junction, 'secret.json')).ok, false);
+});
+
+test('Windows chunked readPrivateRegularBytes reads >6.5 MiB private logs cleanly without IPC_BUFFER_OVERFLOW', { skip: !isWin }, t => {
+  const root = tempDir(t, 'plan-win-biglog-');
+  const stateDir = path.join(root, '.codex-plan-runner', 'big-log');
+  ensurePrivateDirectory(stateDir);
+  const bigLog = path.join(stateDir, 'raw.log');
+
+  // Create a 7 MiB private file (would exceed the 8 MiB sync IPC buffer if Base64-encoded in one shot).
+  const line = '0123456789abcdef'.repeat(64) + '\n'; // 1025 bytes
+  const payload = Buffer.from(line.repeat(7200), 'utf8'); // ~7.38 MiB
+  assert.ok(payload.length > 7 * 1024 * 1024);
+
+  const fd = openPrivateFileForWrite(bigLog);
+  try { fs.writeFileSync(fd, payload); } finally { fs.closeSync(fd); }
+
+  const readBack = readPrivateRegularBytes(bigLog);
+  assert.equal(readBack.length, payload.length);
+  assert.equal(readBack.equals(payload), true);
 });
