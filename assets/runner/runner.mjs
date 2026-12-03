@@ -147,7 +147,19 @@ function inside(root, relative) {
   // Check the nearest existing ancestor as well, so symlink parents cannot escape.
   let ancestor = file;
   while (!fs.existsSync(ancestor)) ancestor = path.dirname(ancestor);
-  const real = canonicalPath(ancestor);
+  let real;
+  try { real = canonicalPath(ancestor); }
+  catch (error) {
+    if (process.platform === 'win32' && (error.code === 'EPERM' || error.code === 'EACCES')
+        && (ancestor.includes('.codex-plan-runner') || relative.includes('.codex-plan-runner'))) {
+      throw Object.assign(new Error(
+        `${error.message} — Access to .codex-plan-runner was denied by its owner-only NTFS ACL. `
+        + 'This typically happens when .codex-plan-runner was created under a different Windows user or Codex workspace sandbox SID. '
+        + 'Run plan-and-run outside the Codex workspace sandbox under your signed-in Windows account (inspect and remove any sandbox-owned .codex-plan-runner from the account that created it).',
+      ), { code: error.code, path: ancestor, cause: error });
+    }
+    throw error;
+  }
   if (real !== root && !real.startsWith(root + path.sep)) throw new Error(`Symlink escapes repository: ${relative}`);
   return file;
 }
@@ -686,8 +698,19 @@ async function execute(argv, lifecycle = {}) {
   if (['start','resume','launch','preflight'].includes(options.command)) {
     readiness = await preflight();
     if (options.command === 'preflight' || !readiness.ready) {
-      const report = writeCommandReport(plan, 'preflight', {...readiness,next_action:readiness.errors.length ? 'Resolve the listed prerequisites, then repeat the same range.' : readiness.stops_at ? `Resolve the manual boundary at ${readiness.stops_at} separately.` : 'Launch the reviewed selected range.'});
-      output(options.json ? JSON.stringify(publicProjection(report)) : `Preflight ${report.ready ? 'ready' : 'blocked'}: plan=${plan.manifest.plan_id}; range=${report.selected.join(',')}; capabilities=${report.capabilities.map(x=>x.capability).join(',') || 'legacy receipts'}; result=${report.report_file}\n${report.errors.map(x=>x.message).join('\n')}\nNext: ${report.next_action}`);
+      const stateRoot = path.join(plan.root, '.codex-plan-runner');
+      const skipWindowsAuthStateCreation = process.platform === 'win32'
+        && !readiness.ready
+        && readiness.errors.some(item => item.kind === 'authentication')
+        && !fs.existsSync(stateRoot);
+      const nextAction = skipWindowsAuthStateCreation
+        ? 'Resolve local authentication (on Windows, run outside the Codex workspace sandbox under your signed-in Windows account so local auth and .codex-plan-runner NTFS ACLs use your real SID), then repeat the same range.'
+        : readiness.errors.length ? 'Resolve the listed prerequisites, then repeat the same range.' : readiness.stops_at ? `Resolve the manual boundary at ${readiness.stops_at} separately.` : 'Launch the reviewed selected range.';
+      const body = { ...readiness, next_action: nextAction };
+      const report = skipWindowsAuthStateCreation
+        ? publicProjection({ schema_version: 1, id: randomUUID(), kind: 'preflight', plan_id: plan.manifest.plan_id, recorded_at: new Date().toISOString(), ...body, report_file: null })
+        : writeCommandReport(plan, 'preflight', body);
+      output(options.json ? JSON.stringify(publicProjection(report)) : `Preflight ${report.ready ? 'ready' : 'blocked'}: plan=${plan.manifest.plan_id}; range=${report.selected.join(',')}; capabilities=${report.capabilities.map(x=>x.capability).join(',') || 'legacy receipts'}; result=${report.report_file || 'not written (authentication failed before state creation)'}\n${report.errors.map(x=>x.message).join('\n')}\nNext: ${report.next_action}`);
       return report.ready ? 0 : 2;
     }
     if (options.command === 'launch') {

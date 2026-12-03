@@ -745,3 +745,31 @@ test('Windows runtime-prepare and runtime-apply succeed with host-checks artifac
   assert.equal(applied.status, 0, applied.stdout + '\n' + applied.stderr);
   assert.match(applied.stdout, /Runtime upgrade reconciled/);
 });
+
+test('Windows failed auth preflight does not create .codex-plan-runner before real-user escalation', { skip: !isWin }, t => {
+  const f = createFixture(t, { slug: 'win-auth-sandbox-guard' });
+  const unauthBin = path.join(f.root, 'unauth-codex.mjs');
+  fs.writeFileSync(unauthBin, 'console.log("Not logged in"); process.exit(1);\n');
+  const localRun = path.join(f.root, `docs/implementation-plans/${f.slug}/runner/run.mjs`);
+
+  const stateRoot = path.join(f.root, '.codex-plan-runner');
+  assert.equal(fs.existsSync(stateRoot), false);
+
+  const blocked = spawnSync(
+    process.execPath,
+    [localRun, 'preflight', '--step', '01', '--repo', f.root, '--manifest', f.manifestRel, '--codex-bin', unauthBin, '--json'],
+    { cwd: f.container, env: f.env, encoding: 'utf8', timeout: 45000, windowsHide: true },
+  );
+  assert.equal(blocked.status, 2, blocked.stdout + '\n' + blocked.stderr);
+  const report = JSON.parse(blocked.stdout);
+  assert.equal(report.ready, false);
+  assert.equal(report.report_file, null);
+  assert.match(report.next_action, /outside the Codex workspace sandbox/i);
+  assert.equal(fs.existsSync(stateRoot), false, 'failed auth preflight on Windows must not poison repo with sandbox-SID .codex-plan-runner');
+
+  // Subsequent authenticated preflight (simulating escalated real-user run) succeeds cleanly.
+  const ok = f.runCli(['preflight', '--step', '01', '--json']);
+  assert.equal(ok.status, 0, ok.stdout + '\n' + ok.stderr);
+  assert.equal(JSON.parse(ok.stdout).ready, true);
+  assert.equal(fs.existsSync(stateRoot), true);
+});

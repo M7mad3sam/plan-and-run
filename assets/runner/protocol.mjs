@@ -54,12 +54,57 @@ function durationMs(value) {
 
 function dateDelay(value, now) {
   const text = String(value).trim();
-  const human = text.match(/^(\d{1,2}:\d{2}(?::\d{2})?\s*[AP]M)\s+on\s+([A-Za-z]{3,9}\s+\d{1,2},?\s+\d{4})(?:\s+(UTC|GMT|CET|CEST|[+-]\d{2}:?\d{2}))?/i);
-  const date = text.match(/^\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}(?::\d{2}(?:\.\d+)?)?(?:Z|[+-]\d{2}:?\d{2})/i)?.[0]
-    || text.match(/^[A-Za-z]{3},\s*\d{1,2}\s+[A-Za-z]{3}\s+\d{4}\s+\d{2}:\d{2}:\d{2}\s+GMT/i)?.[0]
-    || (human ? `${human[2]} ${human[1]}${human[3] ? ` ${human[3]}` : ""}` : "")
-    || text;
-  const timestamp = Date.parse(date);
+  const iso = text.match(/^\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}(?::\d{2}(?:\.\d+)?)?(?:Z|[+-]\d{2}:?\d{2})/i)?.[0];
+  if (iso) {
+    const ts = Date.parse(iso);
+    return Number.isFinite(ts) ? Math.max(0, ts - now) : null;
+  }
+  const rfc = text.match(/^[A-Za-z]{3},\s*\d{1,2}\s+[A-Za-z]{3}\s+\d{4}\s+\d{2}:\d{2}:\d{2}\s+GMT/i)?.[0];
+  if (rfc) {
+    const ts = Date.parse(rfc);
+    return Number.isFinite(ts) ? Math.max(0, ts - now) : null;
+  }
+  // e.g. "3:43 AM on Dec 3rd, 2026 UTC"
+  const timeOnDate = text.match(/^(\d{1,2}:\d{2}(?::\d{2})?\s*[AP]M)\s+on\s+([A-Za-z]{3,9})\s+(\d{1,2})(?:st|nd|rd|th)?,?\s+(\d{4})(?:\s+(UTC|GMT|CET|CEST|[+-]\d{2}:?\d{2}))?/i);
+  if (timeOnDate) {
+    const ts = Date.parse(`${timeOnDate[2]} ${timeOnDate[3]}, ${timeOnDate[4]} ${timeOnDate[1]}${timeOnDate[5] ? ` ${timeOnDate[5]}` : ""}`);
+    return Number.isFinite(ts) ? Math.max(0, ts - now) : null;
+  }
+  // e.g. "Dec 3rd, 2026 3:43 AM." or "Dec 3, 2026 at 3:43 AM UTC" (Codex CLI v0.172+)
+  const dateWithTime = text.match(/^([A-Za-z]{3,9})\s+(\d{1,2})(?:st|nd|rd|th)?,?\s+(\d{4})(?:\s+at|\s*,)?\s+(\d{1,2}:\d{2}(?::\d{2})?(?:\s*[AP]M)?)(?:\s+(UTC|GMT|CET|CEST|[+-]\d{2}:?\d{2}))?/i);
+  if (dateWithTime) {
+    const ts = Date.parse(`${dateWithTime[1]} ${dateWithTime[2]}, ${dateWithTime[3]} ${dateWithTime[4]}${dateWithTime[5] ? ` ${dateWithTime[5]}` : ""}`);
+    return Number.isFinite(ts) ? Math.max(0, ts - now) : null;
+  }
+  // e.g. "3:43 AM." or "15:43" or "3:43 AM UTC" (same-day/next-day local or UTC reset)
+  const timeOnly = text.match(/^(\d{1,2}):(\d{2})(?::(\d{2}))?(?:\s*([AP]M))?(?:\s+(UTC|GMT))?[.,;)]*$/i);
+  if (timeOnly) {
+    let hour = Number(timeOnly[1]);
+    const minute = Number(timeOnly[2]);
+    const second = timeOnly[3] ? Number(timeOnly[3]) : 0;
+    const meridiem = timeOnly[4]?.toUpperCase();
+    const tz = timeOnly[5]?.toUpperCase();
+    if (minute > 59 || second > 59) return null;
+    if (meridiem) {
+      if (hour < 1 || hour > 12) return null;
+      if (meridiem === "AM") hour = hour === 12 ? 0 : hour;
+      else hour = hour === 12 ? 12 : hour + 12;
+    } else if (hour > 23) {
+      return null;
+    }
+    const candidate = new Date(now);
+    if (tz === "UTC" || tz === "GMT") {
+      candidate.setUTCHours(hour, minute, second, 0);
+      if (candidate.getTime() <= now) candidate.setUTCDate(candidate.getUTCDate() + 1);
+    } else {
+      candidate.setHours(hour, minute, second, 0);
+      if (candidate.getTime() <= now) candidate.setDate(candidate.getDate() + 1);
+    }
+    const ts = candidate.getTime();
+    return Number.isFinite(ts) ? Math.max(0, ts - now) : null;
+  }
+  const cleaned = text.replace(/[.,;)\s]+$/, "").replace(/\b(\d{1,2})(?:st|nd|rd|th)\b/gi, "$1");
+  const timestamp = Date.parse(cleaned);
   return Number.isFinite(timestamp) ? Math.max(0, timestamp - now) : null;
 }
 
