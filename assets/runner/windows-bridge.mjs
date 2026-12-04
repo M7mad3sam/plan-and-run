@@ -56,7 +56,7 @@ const UTILS_WORKER_SOURCE = `
 import { parentPort, workerData } from 'node:worker_threads';
 import { spawn } from 'node:child_process';
 
-const { shared, psPath, encodedBootstrap, csFile, startupTimeoutMs } = workerData;
+const { shared, psPath, encodedBootstrap, csFile, helperCwd, startupTimeoutMs } = workerData;
 const ctrl = new Int32Array(shared, 0, 4); // [0]=state (0=idle,1=done,2=err), [1]=byteLen
 const payloadView = new Uint8Array(shared, 16);
 
@@ -117,6 +117,7 @@ function startHost() {
   }, startupTimeoutMs);
 
   ps = spawn(psPath, ['-NoProfile', '-NonInteractive', '-InputFormat', 'None', '-OutputFormat', 'Text', '-EncodedCommand', encodedBootstrap], {
+    cwd: helperCwd,
     stdio: ['pipe', 'pipe', 'pipe'],
     shell: false,
     windowsHide: true,
@@ -201,7 +202,8 @@ function ensureSyncBridge() {
       psPath,
       encodedBootstrap,
       csFile: NATIVE_UTILS_CS,
-      startupTimeoutMs: 45000,
+      helperCwd: os.tmpdir(),
+      startupTimeoutMs: 90000,
     },
   });
   worker.unref();
@@ -216,7 +218,7 @@ export function resetWindowsBridgeForTesting() {
   }
 }
 
-export function callWindowsUtilitySync(request, { timeoutMs = 50000 } = {}) {
+export function callWindowsUtilitySync(request, { timeoutMs = 95000 } = {}) {
   const bridge = ensureSyncBridge();
   Atomics.store(bridge.ctrl, 0, 0);
   Atomics.store(bridge.ctrl, 1, 0);
@@ -278,7 +280,7 @@ export function preflightWindowsCapabilities({ probeRoot } = {}) {
     op: 'preflight_probe',
     node_exe: process.execPath,
     probe_root: probeRoot || null,
-  }, { timeoutMs: 50000 });
+  }, { timeoutMs: 95000 });
   if (!result.ok) {
     return {
       ok: false,

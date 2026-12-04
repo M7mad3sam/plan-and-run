@@ -101,6 +101,7 @@ function main() {
     fs.writeFileSync(full, content);
   };
   console.log('Synthetic resume demo — no model calls or live authentication.');
+  let mainError = null;
   try {
     fs.mkdirSync(root);
     fs.mkdirSync(authHome);
@@ -141,7 +142,7 @@ function main() {
     const relocated = path.join(container, 'relocated-project');
     fs.renameSync(root, relocated);
     root = relocated;
-    fs.rmSync(temporarySkill, { recursive: true });
+    fs.rmSync(temporarySkill, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
     console.log('1. Generated a plan, relocated it before execution, and removed its temporary skill copy.');
     const runner = (action, args) => command(process.execPath, [
       path.join(root, bundle, 'run.mjs'), action, ...args,
@@ -176,14 +177,27 @@ function main() {
     command(process.execPath, ['checks/package-02.mjs']);
     console.log('4. Resume skipped package 01 and ran package 02 only; the original receipt stayed unchanged.');
     console.log('5. Both arithmetic checks passed again against the final files.');
+  } catch (error) {
+    mainError = error;
+    throw error;
   } finally {
     const lock = path.join(root, '.codex-plan-runner', slug, 'runner.lock');
     if (fs.existsSync(lock)) {
-      throw new Error(`Fixture retained because runner ownership is unresolved: ${container}`);
+      if (!mainError) {
+        throw new Error(`Fixture retained because runner ownership is unresolved: ${container}`);
+      }
+      console.error(`Fixture retained because runner ownership is unresolved: ${container}`);
+    } else if (mainError) {
+      try {
+        fs.rmSync(container, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
+      } catch (cleanupError) {
+        console.error(`Temporary fixture cleanup failed after error: ${cleanupError.message}`);
+      }
+    } else {
+      fs.rmSync(container, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
+      assert.equal(fs.existsSync(container), false, 'Temporary fixture cleanup must succeed');
+      console.log('6. Temporary repository and configuration removed.');
     }
-    fs.rmSync(container, { recursive: true, force: true });
-    assert.equal(fs.existsSync(container), false, 'Temporary fixture cleanup must succeed');
-    console.log('6. Temporary repository and configuration removed.');
   }
 }
 
