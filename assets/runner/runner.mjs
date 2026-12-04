@@ -163,7 +163,7 @@ function inside(root, relative) {
   if (real !== root && !real.startsWith(root + path.sep)) throw new Error(`Symlink escapes repository: ${relative}`);
   return file;
 }
-function git(root, ...args) { return execFileSync('git', ['-C', root, ...args], { encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] }).trim(); }
+function git(root, ...args) { return execFileSync('git', ['-C', root, ...args], { encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'], windowsHide: true }).trim(); }
 function source(root) { return { head: git(root, 'rev-parse', 'HEAD'), branch: git(root, 'branch', '--show-current'), dirty: Boolean(git(root, 'status', '--porcelain')) }; }
 
 export function loadPlan(options) {

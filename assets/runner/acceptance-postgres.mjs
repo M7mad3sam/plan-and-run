@@ -15,7 +15,7 @@ const INSPECT_FORMAT = '{{json .Id}}|{{json .Name}}|{{json .Image}}|{{json .Conf
 function docker(args, options = {}) {
   const result = spawnSync('docker', args, {
     encoding: 'utf8', timeout: 30_000, maxBuffer: 1024 * 1024,
-    stdio: ['pipe', 'pipe', 'pipe'], shell: false, ...options,
+    stdio: ['pipe', 'pipe', 'pipe'], shell: false, windowsHide: true, ...options,
   });
   if (result.error || result.signal || result.status !== 0) {
     // Docker errors may contain environment or connection details. Keep the

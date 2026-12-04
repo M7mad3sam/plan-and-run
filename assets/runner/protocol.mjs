@@ -70,6 +70,23 @@ function extractExplicitZone(tail) {
   return match ? match[1] : "";
 }
 
+const MINUTE_PRECISION_BUFFER_MS = 60_000;
+const TIME_ONLY_PAST_GRACE_MS = 15 * 60_000;
+
+function resolveTimeOnlyDelay(yesterdayTs, todayTs, tomorrowTs, now, hasSeconds) {
+  const pad = hasSeconds ? 0 : MINUTE_PRECISION_BUFFER_MS;
+  const targetYesterday = yesterdayTs + pad;
+  if (Number.isFinite(targetYesterday) && targetYesterday <= now && (now - targetYesterday) <= TIME_ONLY_PAST_GRACE_MS) {
+    return 0;
+  }
+  const targetToday = todayTs + pad;
+  if (!Number.isFinite(targetToday)) return null;
+  if (targetToday > now) return targetToday - now;
+  if ((now - targetToday) <= TIME_ONLY_PAST_GRACE_MS) return 0;
+  const targetTomorrow = tomorrowTs + pad;
+  return Number.isFinite(targetTomorrow) ? Math.max(0, targetTomorrow - now) : null;
+}
+
 function dateDelay(value, now) {
   const text = String(value).trim();
   const iso = text.match(/^\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}(?::\d{2}(?:\.\d+)?)?(?:Z|[+-]\d{2}:?\d{2})/i)?.[0];
@@ -93,15 +110,18 @@ function dateDelay(value, now) {
   const dateWithTime = text.match(/^([A-Za-z]{3,9})\s+(\d{1,2})(?:st|nd|rd|th)?,?\s+(\d{4})(?:\s+at|\s*,)?\s+(\d{1,2}:\d{2}(?::\d{2})?(?:\s*[AP]M)?)/i);
   if (dateWithTime) {
     const zone = normalizeZone(extractExplicitZone(text.slice(dateWithTime[0].length)));
+    const hasSeconds = /:\d{2}:\d{2}/.test(dateWithTime[4]);
     const ts = Date.parse(`${dateWithTime[1]} ${dateWithTime[2]}, ${dateWithTime[3]} ${dateWithTime[4]}${zone ? ` ${zone}` : ""}`);
-    return Number.isFinite(ts) ? Math.max(0, ts - now) : null;
+    const target = ts + (hasSeconds ? 0 : MINUTE_PRECISION_BUFFER_MS);
+    return Number.isFinite(target) ? Math.max(0, target - now) : null;
   }
   // e.g. "3:43 AM." or "15:43" or "3:43 AM UTC" or "3:43 AM GMT-0800" (same-day/next-day reset)
   const timeOnly = text.match(/^(\d{1,2}):(\d{2})(?::(\d{2}))?(?:\s*([AP]M))?(?:\s+\(?((?:UTC|GMT)[+-]\d{2}:?\d{2}|[+-]\d{2}:?\d{2}|UTC|GMT|CET|CEST|Z)\)?)?[.,;)]*$/i);
   if (timeOnly) {
     let hour = Number(timeOnly[1]);
     const minute = Number(timeOnly[2]);
-    const second = timeOnly[3] ? Number(timeOnly[3]) : 0;
+    const hasSeconds = Boolean(timeOnly[3]);
+    const second = hasSeconds ? Number(timeOnly[3]) : 0;
     const meridiem = timeOnly[4]?.toUpperCase();
     const zone = normalizeZone(timeOnly[5]);
     if (minute > 59 || second > 59) return null;
@@ -121,20 +141,26 @@ function dateDelay(value, now) {
       const offsetMs = sign * (offHours * 60 + offMins) * 60_000;
       const localInZone = new Date(now + offsetMs);
       const y = localInZone.getUTCFullYear(), m = localInZone.getUTCMonth(), d = localInZone.getUTCDate();
-      let ts = Date.UTC(y, m, d, hour, minute, second, 0) - offsetMs;
-      if (ts <= now) ts = Date.UTC(y, m, d + 1, hour, minute, second, 0) - offsetMs;
-      return Number.isFinite(ts) ? Math.max(0, ts - now) : null;
+      return resolveTimeOnlyDelay(
+        Date.UTC(y, m, d - 1, hour, minute, second, 0) - offsetMs,
+        Date.UTC(y, m, d, hour, minute, second, 0) - offsetMs,
+        Date.UTC(y, m, d + 1, hour, minute, second, 0) - offsetMs,
+        now,
+        hasSeconds,
+      );
     }
-    const candidate = new Date(now);
-    if (zone === "UTC" || zone === "GMT") {
-      candidate.setUTCHours(hour, minute, second, 0);
-      if (candidate.getTime() <= now) candidate.setUTCDate(candidate.getUTCDate() + 1);
-    } else {
-      candidate.setHours(hour, minute, second, 0);
-      if (candidate.getTime() <= now) candidate.setDate(candidate.getDate() + 1);
-    }
-    const ts = candidate.getTime();
-    return Number.isFinite(ts) ? Math.max(0, ts - now) : null;
+    const makeCandidate = dayOffset => {
+      const candidate = new Date(now);
+      if (zone === "UTC" || zone === "GMT") {
+        candidate.setUTCDate(candidate.getUTCDate() + dayOffset);
+        candidate.setUTCHours(hour, minute, second, 0);
+      } else {
+        candidate.setDate(candidate.getDate() + dayOffset);
+        candidate.setHours(hour, minute, second, 0);
+      }
+      return candidate.getTime();
+    };
+    return resolveTimeOnlyDelay(makeCandidate(-1), makeCandidate(0), makeCandidate(1), now, hasSeconds);
   }
   const cleaned = text.replace(/[.,;)\s]+$/, "").replace(/\b(\d{1,2})(?:st|nd|rd|th)\b/gi, "$1");
   const timestamp = Date.parse(cleaned);

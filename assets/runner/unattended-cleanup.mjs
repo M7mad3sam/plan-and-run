@@ -92,7 +92,7 @@ function fixtureClean(fixture, cleanup, { kind, packageId, planHash, purpose, hi
   require(typeof fixture.docker_endpoint === 'string' && endpoint === fixture.docker_endpoint, 'current fixture Docker endpoint ownership changed');
   // Fixed read-only inventory only. A failed daemon query is never absence.
   const result = childProcess.spawnSync('docker', ['container', 'ls', '--all', '--quiet', '--no-trunc', '--filter', `id=${fixture.container_id}`],
-    { encoding: 'utf8', timeout: 30000, maxBuffer: 1024 * 1024, stdio: ['ignore', 'pipe', 'pipe'], shell: false });
+    { encoding: 'utf8', timeout: 30000, maxBuffer: 1024 * 1024, stdio: ['ignore', 'pipe', 'pipe'], shell: false, windowsHide: true });
   require(!result.error && !result.signal && result.status === 0 && typeof result.stdout === 'string', 'current fixture absence inspection failed; no resources were changed');
   require(result.stdout.trim() === '', 'owned PostgreSQL fixture remains in current Docker inventory');
 }

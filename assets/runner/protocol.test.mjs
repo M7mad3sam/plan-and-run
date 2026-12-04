@@ -50,25 +50,32 @@ test("subscription usage caps retry at human dates or fall back to backoff", t =
 });
 
 test("Codex CLI ordinal-date and time-only usage-limit timestamps parse accurately", t => {
-  // 2026-12-02 23:35:00 local time (before midnight) -> "Dec 3rd, 2026 3:43 AM." and "3:43 AM." both resolve to Dec 3 03:43 local.
+  // Minute-only Codex reset timestamps target the end of the stated minute (+60s)
+  // so the runner does not wake up at :00 before the actual reset second.
   const beforeMidnight = new Date(2026, 11, 2, 23, 35, 0).getTime();
-  const targetDec3 = new Date(2026, 11, 3, 3, 43, 0).getTime();
+  const targetDec3MinuteEnd = new Date(2026, 11, 3, 3, 44, 0).getTime();
   t.mock.method(Date, "now", () => beforeMidnight);
 
   const ordinalDate = classify(
     "You’ve hit your usage limit. Upgrade to Pro (https://chatgpt.com/explore/pro), visit https://chatgpt.com/settings/usage to purchase more credits or try again at Dec 3rd, 2026 3:43 AM.",
   );
   assert.equal(ordinalDate.kind, "rate-limit");
-  assert.equal(ordinalDate.retryAfterMs, targetDec3 - beforeMidnight);
+  assert.equal(ordinalDate.retryAfterMs, targetDec3MinuteEnd - beforeMidnight);
+
+  const ordinalWithSeconds = classify("You’ve hit your usage limit. Try again at Dec 3rd, 2026 3:43:15 AM.");
+  assert.equal(ordinalWithSeconds.retryAfterMs, new Date(2026, 11, 3, 3, 43, 15).getTime() - beforeMidnight);
 
   const timeOnlyBeforeMidnight = classify(
     "You’ve hit your usage limit. Upgrade to Pro (https://chatgpt.com/explore/pro), visit https://chatgpt.com/settings/usage to purchase more credits or try again at 3:43 AM.",
   );
   assert.equal(timeOnlyBeforeMidnight.kind, "rate-limit");
-  assert.equal(timeOnlyBeforeMidnight.retryAfterMs, targetDec3 - beforeMidnight);
+  assert.equal(timeOnlyBeforeMidnight.retryAfterMs, targetDec3MinuteEnd - beforeMidnight);
+
+  const timeOnlyWithSeconds = classify("You’ve hit your usage limit. Try again at 3:43:15 AM.");
+  assert.equal(timeOnlyWithSeconds.retryAfterMs, new Date(2026, 11, 3, 3, 43, 15).getTime() - beforeMidnight);
 
   const ordinalUtc = classify("You’ve hit your usage limit. Try again at Dec 21st, 2026 11:59 PM UTC.");
-  assert.equal(ordinalUtc.retryAfterMs, Date.UTC(2026, 11, 21, 23, 59, 0) - beforeMidnight);
+  assert.equal(ordinalUtc.retryAfterMs, Date.UTC(2026, 11, 22, 0, 0, 0) - beforeMidnight);
 
   // 2026-12-03 00:08:00 local time (after midnight) -> "3:43 AM." stays on Dec 3 (same day).
   const afterMidnight = new Date(2026, 11, 3, 0, 8, 0).getTime();
@@ -76,19 +83,46 @@ test("Codex CLI ordinal-date and time-only usage-limit timestamps parse accurate
   const timeOnlyAfterMidnight = classify(
     "You’ve hit your usage limit. Upgrade to Pro (https://chatgpt.com/explore/pro), visit https://chatgpt.com/settings/usage to purchase more credits or try again at 3:43 AM.",
   );
-  assert.equal(timeOnlyAfterMidnight.retryAfterMs, targetDec3 - afterMidnight);
+  assert.equal(timeOnlyAfterMidnight.retryAfterMs, targetDec3MinuteEnd - afterMidnight);
+
+  // Same-minute retry and recent-past clock skew must never wrap time-only resets forward by 24 hours.
+  const duringResetMinute = new Date(2026, 11, 4, 19, 32, 9).getTime();
+  t.mock.method(Date, "now", () => duringResetMinute);
+  assert.equal(
+    classify("You’ve hit your usage limit. Upgrade to Pro or try again at 7:32 PM.").retryAfterMs,
+    51_000,
+  );
+  const justAfterResetMinute = new Date(2026, 11, 4, 19, 33, 5).getTime();
+  t.mock.method(Date, "now", () => justAfterResetMinute);
+  assert.equal(
+    classify("You’ve hit your usage limit. Upgrade to Pro or try again at 7:32 PM.").retryAfterMs,
+    0,
+  );
+  const justAfterMidnight = new Date(2026, 11, 5, 0, 2, 0).getTime();
+  t.mock.method(Date, "now", () => justAfterMidnight);
+  assert.equal(
+    classify("You’ve hit your usage limit. Upgrade to Pro or try again at 11:59 PM.").retryAfterMs,
+    0,
+  );
 
   // Explicit UTC, offset (GMT-0800, UTC-08:00), named zones (PST, CET), and invalid clock/zone values.
   const utcNow = Date.UTC(2026, 11, 3, 1, 0, 0);
   t.mock.method(Date, "now", () => utcNow);
-  assert.equal(classify("You've hit your usage limit. Try again at 3:43 AM UTC.").retryAfterMs, Date.UTC(2026, 11, 3, 3, 43, 0) - utcNow);
-  assert.equal(classify("You've hit your usage limit. Try again at Dec 3rd, 2026 3:43 AM GMT-0800.").retryAfterMs, Date.UTC(2026, 11, 3, 11, 43, 0) - utcNow);
-  assert.equal(classify("You've hit your usage limit. Try again at Dec 3rd, 2026 3:43 AM UTC-08:00.").retryAfterMs, Date.UTC(2026, 11, 3, 11, 43, 0) - utcNow);
-  assert.equal(classify("You've hit your usage limit. Try again at Dec 3rd, 2026 3:43 AM PST.").retryAfterMs, Date.UTC(2026, 11, 3, 11, 43, 0) - utcNow);
-  assert.equal(classify("You've hit your usage limit. Try again at Dec 3rd, 2026 3:43 AM CET.").retryAfterMs, Date.UTC(2026, 11, 3, 2, 43, 0) - utcNow);
+  assert.equal(classify("You've hit your usage limit. Try again at 3:43 AM UTC.").retryAfterMs, Date.UTC(2026, 11, 3, 3, 44, 0) - utcNow);
+  assert.equal(classify("You've hit your usage limit. Try again at Dec 3rd, 2026 3:43 AM GMT-0800.").retryAfterMs, Date.UTC(2026, 11, 3, 11, 44, 0) - utcNow);
+  assert.equal(classify("You've hit your usage limit. Try again at Dec 3rd, 2026 3:43 AM UTC-08:00.").retryAfterMs, Date.UTC(2026, 11, 3, 11, 44, 0) - utcNow);
+  assert.equal(classify("You've hit your usage limit. Try again at Dec 3rd, 2026 3:43 AM PST.").retryAfterMs, Date.UTC(2026, 11, 3, 11, 44, 0) - utcNow);
+  assert.equal(classify("You've hit your usage limit. Try again at Dec 3rd, 2026 3:43 AM CET.").retryAfterMs, Date.UTC(2026, 11, 3, 2, 44, 0) - utcNow);
   assert.equal(classify("You've hit your usage limit. Try again at 3:43 AM on Dec 3rd, 2026 GMT-0800.").retryAfterMs, Date.UTC(2026, 11, 3, 11, 43, 0) - utcNow);
   assert.equal(classify("You've hit your usage limit. Try again at 3:43 AM on Dec 3rd, 2026 PST.").retryAfterMs, Date.UTC(2026, 11, 3, 11, 43, 0) - utcNow);
-  assert.equal(classify("You've hit your usage limit. Try again at 3:43 AM GMT-0800.").retryAfterMs, Date.UTC(2026, 11, 3, 11, 43, 0) - utcNow);
+  assert.equal(classify("You've hit your usage limit. Try again at 3:43 AM GMT-0800.").retryAfterMs, Date.UTC(2026, 11, 3, 11, 44, 0) - utcNow);
+  const utcDuringOffsetMinute = Date.UTC(2026, 11, 3, 11, 43, 12);
+  t.mock.method(Date, "now", () => utcDuringOffsetMinute);
+  assert.equal(classify("You've hit your usage limit. Try again at 3:43 AM GMT-0800.").retryAfterMs, 48_000);
+  const utcAfterOffsetMinute = Date.UTC(2026, 11, 3, 11, 45, 0);
+  t.mock.method(Date, "now", () => utcAfterOffsetMinute);
+  assert.equal(classify("You've hit your usage limit. Try again at 3:43 AM GMT-0800.").retryAfterMs, 0);
+  t.mock.method(Date, "now", () => utcNow);
   assert.equal(classify("You've hit your usage limit. Try again at Dec 3rd, 2026 3:43 AM XYZ.").retryAfterMs, null);
   assert.equal(classify("You've hit your usage limit. Try again at 25:99.").retryAfterMs, null);
   assert.equal(classify("You've hit your usage limit. Try again at 13:00 PM.").retryAfterMs, null);

@@ -16,7 +16,7 @@ const jsonDigest = value => digest(JSON.stringify(value));
 
 function git(root, ...args) {
   return execFileSync('git', ['-C', root, ...args], {
-    encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'], maxBuffer: 32 * 1024 * 1024
+    encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'], maxBuffer: 32 * 1024 * 1024, windowsHide: true
   });
 }
 
