@@ -52,6 +52,24 @@ function durationMs(value) {
   return found && Number.isFinite(total) ? Math.ceil(total) : null;
 }
 
+function normalizeZone(zone) {
+  if (!zone) return "";
+  const upper = zone.toUpperCase();
+  if (upper === "CET") return "+01:00";
+  if (upper === "CEST") return "+02:00";
+  if (upper === "Z") return "UTC";
+  return upper;
+}
+
+function extractExplicitZone(tail) {
+  if (!tail) return "";
+  // Match full offset forms like GMT-0800 / UTC+02:00 / -08:00 before bare GMT/UTC
+  // and require uppercase for alphabetic zone abbreviations (PST, EDT, CET, etc.)
+  // so ordinary lowercase trailing prose ("please retry") is not mistaken for a zone.
+  const match = tail.match(/^\s+\(?((?:(?:UTC|GMT)[+-]\d{2}:?\d{2}|[+-]\d{2}:?\d{2}|[A-Z]{2,5}|Z))\)?(?=\s|$|[.,;)])/);
+  return match ? match[1] : "";
+}
+
 function dateDelay(value, now) {
   const text = String(value).trim();
   const iso = text.match(/^\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}(?::\d{2}(?:\.\d+)?)?(?:Z|[+-]\d{2}:?\d{2})/i)?.[0];
@@ -64,26 +82,28 @@ function dateDelay(value, now) {
     const ts = Date.parse(rfc);
     return Number.isFinite(ts) ? Math.max(0, ts - now) : null;
   }
-  // e.g. "3:43 AM on Dec 3rd, 2026 UTC"
-  const timeOnDate = text.match(/^(\d{1,2}:\d{2}(?::\d{2})?\s*[AP]M)\s+on\s+([A-Za-z]{3,9})\s+(\d{1,2})(?:st|nd|rd|th)?,?\s+(\d{4})(?:\s+(UTC|GMT|CET|CEST|[+-]\d{2}:?\d{2}))?/i);
+  // e.g. "3:43 AM on Dec 3rd, 2026 GMT-0800" or "3:43 AM on Dec 3rd, 2026 PST"
+  const timeOnDate = text.match(/^(\d{1,2}:\d{2}(?::\d{2})?\s*[AP]M)\s+on\s+([A-Za-z]{3,9})\s+(\d{1,2})(?:st|nd|rd|th)?,?\s+(\d{4})/i);
   if (timeOnDate) {
-    const ts = Date.parse(`${timeOnDate[2]} ${timeOnDate[3]}, ${timeOnDate[4]} ${timeOnDate[1]}${timeOnDate[5] ? ` ${timeOnDate[5]}` : ""}`);
+    const zone = normalizeZone(extractExplicitZone(text.slice(timeOnDate[0].length)));
+    const ts = Date.parse(`${timeOnDate[2]} ${timeOnDate[3]}, ${timeOnDate[4]} ${timeOnDate[1]}${zone ? ` ${zone}` : ""}`);
     return Number.isFinite(ts) ? Math.max(0, ts - now) : null;
   }
-  // e.g. "Dec 3rd, 2026 3:43 AM." or "Dec 3, 2026 at 3:43 AM UTC" (Codex CLI v0.172+)
-  const dateWithTime = text.match(/^([A-Za-z]{3,9})\s+(\d{1,2})(?:st|nd|rd|th)?,?\s+(\d{4})(?:\s+at|\s*,)?\s+(\d{1,2}:\d{2}(?::\d{2})?(?:\s*[AP]M)?)(?:\s+(UTC|GMT|CET|CEST|[+-]\d{2}:?\d{2}))?/i);
+  // e.g. "Dec 3rd, 2026 3:43 AM." or "Dec 3rd, 2026 3:43 AM GMT-0800" or "Dec 3rd, 2026 3:43 AM PST" (Codex CLI v0.172+)
+  const dateWithTime = text.match(/^([A-Za-z]{3,9})\s+(\d{1,2})(?:st|nd|rd|th)?,?\s+(\d{4})(?:\s+at|\s*,)?\s+(\d{1,2}:\d{2}(?::\d{2})?(?:\s*[AP]M)?)/i);
   if (dateWithTime) {
-    const ts = Date.parse(`${dateWithTime[1]} ${dateWithTime[2]}, ${dateWithTime[3]} ${dateWithTime[4]}${dateWithTime[5] ? ` ${dateWithTime[5]}` : ""}`);
+    const zone = normalizeZone(extractExplicitZone(text.slice(dateWithTime[0].length)));
+    const ts = Date.parse(`${dateWithTime[1]} ${dateWithTime[2]}, ${dateWithTime[3]} ${dateWithTime[4]}${zone ? ` ${zone}` : ""}`);
     return Number.isFinite(ts) ? Math.max(0, ts - now) : null;
   }
-  // e.g. "3:43 AM." or "15:43" or "3:43 AM UTC" (same-day/next-day local or UTC reset)
-  const timeOnly = text.match(/^(\d{1,2}):(\d{2})(?::(\d{2}))?(?:\s*([AP]M))?(?:\s+(UTC|GMT))?[.,;)]*$/i);
+  // e.g. "3:43 AM." or "15:43" or "3:43 AM UTC" or "3:43 AM GMT-0800" (same-day/next-day reset)
+  const timeOnly = text.match(/^(\d{1,2}):(\d{2})(?::(\d{2}))?(?:\s*([AP]M))?(?:\s+\(?((?:UTC|GMT)[+-]\d{2}:?\d{2}|[+-]\d{2}:?\d{2}|UTC|GMT|CET|CEST|Z)\)?)?[.,;)]*$/i);
   if (timeOnly) {
     let hour = Number(timeOnly[1]);
     const minute = Number(timeOnly[2]);
     const second = timeOnly[3] ? Number(timeOnly[3]) : 0;
     const meridiem = timeOnly[4]?.toUpperCase();
-    const tz = timeOnly[5]?.toUpperCase();
+    const zone = normalizeZone(timeOnly[5]);
     if (minute > 59 || second > 59) return null;
     if (meridiem) {
       if (hour < 1 || hour > 12) return null;
@@ -92,8 +112,21 @@ function dateDelay(value, now) {
     } else if (hour > 23) {
       return null;
     }
+    const offsetMatch = zone.match(/^(?:UTC|GMT)?([+-])(\d{2}):?(\d{2})$/);
+    if (offsetMatch) {
+      const sign = offsetMatch[1] === "-" ? -1 : 1;
+      const offHours = Number(offsetMatch[2]);
+      const offMins = Number(offsetMatch[3]);
+      if (offHours > 14 || offMins > 59) return null;
+      const offsetMs = sign * (offHours * 60 + offMins) * 60_000;
+      const localInZone = new Date(now + offsetMs);
+      const y = localInZone.getUTCFullYear(), m = localInZone.getUTCMonth(), d = localInZone.getUTCDate();
+      let ts = Date.UTC(y, m, d, hour, minute, second, 0) - offsetMs;
+      if (ts <= now) ts = Date.UTC(y, m, d + 1, hour, minute, second, 0) - offsetMs;
+      return Number.isFinite(ts) ? Math.max(0, ts - now) : null;
+    }
     const candidate = new Date(now);
-    if (tz === "UTC" || tz === "GMT") {
+    if (zone === "UTC" || zone === "GMT") {
       candidate.setUTCHours(hour, minute, second, 0);
       if (candidate.getTime() <= now) candidate.setUTCDate(candidate.getUTCDate() + 1);
     } else {

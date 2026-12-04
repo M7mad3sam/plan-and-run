@@ -630,8 +630,36 @@ test('Windows verifyUnattendedCleanup checks host journal process_identity for a
     }, null, 2) + '\n');
   };
 
-  // 1. Absent PID passes.
-  writeJournal({ pid: 2146000999, pgid: 2146000999, id, helper, process_identity: 'd'.repeat(64) });
+  // 1. Absent PID with current codex-plan-host-validation evidence passes.
+  const evidenceFile = path.join(hostDir, `host-${id}-host-validation.json`);
+  const sourceInventory = { head: '0'.repeat(40), branch: 'main', files: [], excluded_paths: [] };
+  writePrivateFileExclusive(evidenceFile, JSON.stringify({
+    schema_version: 1,
+    kind: 'codex-plan-host-validation',
+    root: f.root,
+    package_id: '01',
+    plan_hash: planHash,
+    source: { ...sourceInventory, sha256: sha256(JSON.stringify(sourceInventory)) },
+    automatic: { id, recipe_id: 'npm-checks', cleanup_verified: true },
+  }, null, 2) + '\n');
+  const writeJournalWithEvidence = proc => {
+    if (fs.existsSync(journalFile)) fs.unlinkSync(journalFile);
+    writePrivateFileExclusive(journalFile, JSON.stringify({
+      schema_version: 1,
+      kind: 'automatic-host-validation',
+      id,
+      root: f.root,
+      package_id: '01',
+      plan_hash: planHash,
+      recipe_id: 'npm-checks',
+      phase: 'completed',
+      cleanup_verified: true,
+      data_directory: path.join(hostDir, `data-${id}`),
+      evidence_file: evidenceFile,
+      process: proc,
+    }, null, 2) + '\n');
+  };
+  writeJournalWithEvidence({ pid: 2146000999, pgid: 2146000999, id, helper, process_identity: 'd'.repeat(64) });
   assert.equal(verifyUnattendedCleanup(basePlan).cleanup_verified, true);
 
   // 2. Live PID with different historical process_identity (PID reuse) passes without signaling.

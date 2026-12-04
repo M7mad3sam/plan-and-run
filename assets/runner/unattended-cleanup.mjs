@@ -10,7 +10,7 @@ import { inspectSavedProcessOwnership, probeProcessPresence, probeManagedGroupPr
 
 const UUID = /^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/;
 const HASH = /^[a-f0-9]{64}$/;
-const HOST_EVIDENCE_KIND = 'site-plan-host-validation';
+const HOST_EVIDENCE_KINDS = new Set(['site-plan-host-validation', 'codex-plan-host-validation']);
 const terminal = new Set(['completed', 'failed', 'interrupted']);
 const hash = value => createHash('sha256').update(value).digest('hex');
 const same = (a, b) => JSON.stringify(a) === JSON.stringify(b);
@@ -178,7 +178,7 @@ function hostJournal(plan, pending, packageId, historical = false) {
   require(!pending.file || journal.evidence_file, 'pending host evidence is absent from cleanup journal');
   if (journal.evidence_file) {
     const { file: evidenceFile, value: evidence } = read(plan, journal.evidence_file);
-    require(path.dirname(file) === path.dirname(evidenceFile) && evidence.schema_version === 1 && evidence.kind === HOST_EVIDENCE_KIND
+    require(path.dirname(file) === path.dirname(evidenceFile) && evidence.schema_version === 1 && HOST_EVIDENCE_KINDS.has(evidence.kind)
       && evidence.root === plan.root && evidence.package_id === packageId && evidence.plan_hash === plan.planHash
       && evidence.automatic?.id === journal.id && evidence.automatic?.recipe_id === journal.recipe_id && evidence.automatic?.cleanup_verified === true,
     'host journal/evidence ownership or cleanup mismatch');

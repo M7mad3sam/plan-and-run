@@ -134,7 +134,14 @@ test('legacy host evidence cleanup is hash-bound to pending evidence and source'
   fs.writeFileSync(evidenceFile, JSON.stringify(evidence)); f.journal.evidence_file = evidenceFile; f.write();
   f.entry.recovery.pending_evidence.file = path.relative(f.root, evidenceFile); f.entry.recovery.pending_evidence.sha256 = hash(fs.readFileSync(evidenceFile));
   assert.equal(verifyUnattendedCleanup(f.plan).cleanup_verified, true);
-  evidence.automatic.cleanup_verified = false; fs.writeFileSync(evidenceFile, JSON.stringify(evidence));
+  evidence.kind = 'codex-plan-host-validation'; fs.writeFileSync(evidenceFile, JSON.stringify(evidence));
+  f.entry.recovery.pending_evidence.sha256 = hash(fs.readFileSync(evidenceFile));
+  assert.equal(verifyUnattendedCleanup(f.plan).cleanup_verified, true);
+  evidence.kind = 'unknown-host-validation'; fs.writeFileSync(evidenceFile, JSON.stringify(evidence));
+  f.entry.recovery.pending_evidence.sha256 = hash(fs.readFileSync(evidenceFile));
+  assert.throws(() => verifyUnattendedCleanup(f.plan), /ownership or cleanup/);
+  evidence.kind = 'codex-plan-host-validation'; evidence.automatic.cleanup_verified = false; fs.writeFileSync(evidenceFile, JSON.stringify(evidence));
+  f.entry.recovery.pending_evidence.sha256 = hash(fs.readFileSync(evidenceFile));
   assert.throws(() => verifyUnattendedCleanup(f.plan), /ownership or cleanup/);
 });
 

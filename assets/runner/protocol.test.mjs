@@ -78,10 +78,18 @@ test("Codex CLI ordinal-date and time-only usage-limit timestamps parse accurate
   );
   assert.equal(timeOnlyAfterMidnight.retryAfterMs, targetDec3 - afterMidnight);
 
-  // Explicit UTC time-only and invalid clock values.
+  // Explicit UTC, offset (GMT-0800, UTC-08:00), named zones (PST, CET), and invalid clock/zone values.
   const utcNow = Date.UTC(2026, 11, 3, 1, 0, 0);
   t.mock.method(Date, "now", () => utcNow);
   assert.equal(classify("You've hit your usage limit. Try again at 3:43 AM UTC.").retryAfterMs, Date.UTC(2026, 11, 3, 3, 43, 0) - utcNow);
+  assert.equal(classify("You've hit your usage limit. Try again at Dec 3rd, 2026 3:43 AM GMT-0800.").retryAfterMs, Date.UTC(2026, 11, 3, 11, 43, 0) - utcNow);
+  assert.equal(classify("You've hit your usage limit. Try again at Dec 3rd, 2026 3:43 AM UTC-08:00.").retryAfterMs, Date.UTC(2026, 11, 3, 11, 43, 0) - utcNow);
+  assert.equal(classify("You've hit your usage limit. Try again at Dec 3rd, 2026 3:43 AM PST.").retryAfterMs, Date.UTC(2026, 11, 3, 11, 43, 0) - utcNow);
+  assert.equal(classify("You've hit your usage limit. Try again at Dec 3rd, 2026 3:43 AM CET.").retryAfterMs, Date.UTC(2026, 11, 3, 2, 43, 0) - utcNow);
+  assert.equal(classify("You've hit your usage limit. Try again at 3:43 AM on Dec 3rd, 2026 GMT-0800.").retryAfterMs, Date.UTC(2026, 11, 3, 11, 43, 0) - utcNow);
+  assert.equal(classify("You've hit your usage limit. Try again at 3:43 AM on Dec 3rd, 2026 PST.").retryAfterMs, Date.UTC(2026, 11, 3, 11, 43, 0) - utcNow);
+  assert.equal(classify("You've hit your usage limit. Try again at 3:43 AM GMT-0800.").retryAfterMs, Date.UTC(2026, 11, 3, 11, 43, 0) - utcNow);
+  assert.equal(classify("You've hit your usage limit. Try again at Dec 3rd, 2026 3:43 AM XYZ.").retryAfterMs, null);
   assert.equal(classify("You've hit your usage limit. Try again at 25:99.").retryAfterMs, null);
   assert.equal(classify("You've hit your usage limit. Try again at 13:00 PM.").retryAfterMs, null);
 });
