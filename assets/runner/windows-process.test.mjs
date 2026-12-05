@@ -536,7 +536,6 @@ test('Windows stale-lock recovery refuses replacement while Job Object host comp
 
   const sup = spawn(process.execPath, [supScript], { cwd: dir, stdio: 'ignore', windowsHide: true });
   const supExited = new Promise(resolve => sup.once('exit', resolve));
-  sup.unref();
   t.after(async () => {
     try { sup.kill('SIGKILL'); } catch {}
     await Promise.race([supExited, new Promise(r => setTimeout(r, 3000))]);
