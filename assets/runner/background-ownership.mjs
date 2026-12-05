@@ -139,6 +139,7 @@ export function publishBackgroundSession({ root, stateDir, planId }, publish) {
       const lock = read(root, lockFile);
       require(lock.hostname === os.hostname() && UUID.test(lock.token || '') && Number.isSafeInteger(lock.pid) && lock.pid > 1, 'runner lock ownership is malformed');
       require(lock.worker_pid === null || lock.worker_pid === undefined || (Number.isSafeInteger(lock.worker_pid) && lock.worker_pid > 1), 'runner lock worker ownership is malformed');
+      require(lock.worker_host_pid === null || lock.worker_host_pid === undefined || (Number.isSafeInteger(lock.worker_host_pid) && lock.worker_host_pid > 1), 'runner lock worker host ownership is malformed');
       if (process.platform === 'win32') {
         require(!isLockOwnerOrWorkerActive(lock), 'runner lock is active; background publication is forbidden');
       } else {

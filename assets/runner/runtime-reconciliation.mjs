@@ -60,7 +60,8 @@ export function assertRuntimeIdle(plan, runtime) {
       const owner = json(repositoryFile(plan.root, file));
       if (owner.runtime_directory && owner.runtime_directory !== runtime.directory) continue;
       require(owner.hostname === os.hostname() && Number.isSafeInteger(owner.pid) && owner.pid > 1 && typeof owner.token === 'string'
-        && (owner.worker_pid === null || owner.worker_pid === undefined || (Number.isSafeInteger(owner.worker_pid) && owner.worker_pid > 1)),
+        && (owner.worker_pid === null || owner.worker_pid === undefined || (Number.isSafeInteger(owner.worker_pid) && owner.worker_pid > 1))
+        && (owner.worker_host_pid === null || owner.worker_host_pid === undefined || (Number.isSafeInteger(owner.worker_host_pid) && owner.worker_host_pid > 1)),
       `unrecognized runner lock: ${file}`);
       require(!isLockOwnerOrWorkerActive(owner), `another runner or worker may use this runtime: ${file}`);
     }

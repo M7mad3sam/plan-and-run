@@ -201,3 +201,23 @@ test('Windows ensurePrivateDirectory({ recursive: false }) is kernel-atomic unde
     await Promise.all(racers.map(r => r.done));
   }
 });
+
+test('Windows openPrivateFileForWrite verifies reopened handle inode and NTFS ACL and refuses EEXIST', { skip: !isWin }, t => {
+  const root = tempDir(t, 'plan-win-open-priv-');
+  const stateDir = path.join(root, '.codex-plan-runner', 'plan-open');
+  ensurePrivateDirectory(stateDir);
+  const logFile = path.join(stateDir, 'raw.log');
+
+  const fd = openPrivateFileForWrite(logFile);
+  try {
+    const stat = fs.fstatSync(fd, { bigint: true });
+    assert.equal(stat.isFile(), true);
+    assert.equal(stat.nlink, 1n);
+    fs.writeSync(fd, 'private line\n');
+  } finally {
+    fs.closeSync(fd);
+  }
+  assert.equal(verifyPrivateFileSecurity(logFile).ok, true);
+  assert.equal(readPrivateRegularBytes(logFile).toString('utf8'), 'private line\n');
+  assert.throws(() => openPrivateFileForWrite(logFile), err => err && err.code === 'EEXIST');
+});

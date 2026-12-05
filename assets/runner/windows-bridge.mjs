@@ -379,6 +379,8 @@ export function spawnWindowsManagedProcess(command, args = [], {
   let settled = false;
   let workerPid = null;
   let processIdentity = null;
+  let hostPid = null;
+  let hostProcessIdentity = null;
   let creationTime = null;
   let imagePath = null;
   let treeVerifiedAbsent = false;
@@ -469,9 +471,19 @@ export function spawnWindowsManagedProcess(command, args = [], {
         failStartup('CONTAINMENT_VERIFICATION_FAILED', 'Windows Job Object host returned incomplete containment proof.');
         return;
       }
+      const hostInfo = Number.isInteger(host.pid) && host.pid > 0
+        ? callWindowsUtilitySync({ op: 'query_process_identity', pid: host.pid })
+        : { ok: false, alive: false };
+      if (!hostInfo.ok || !hostInfo.alive || typeof hostInfo.process_identity !== 'string') {
+        sendControl({ command: 'abort' });
+        failStartup('JOB_HOST_IDENTITY_FAILED', 'Cannot establish Windows Job Object host birth identity before resuming worker.');
+        return;
+      }
       contained = true;
       workerPid = msg.pid;
       processIdentity = msg.process_identity;
+      hostPid = host.pid;
+      hostProcessIdentity = hostInfo.process_identity;
       creationTime = msg.creation_time || null;
       imagePath = msg.image_path || null;
       childFacade.pid = workerPid;
@@ -479,6 +491,8 @@ export function spawnWindowsManagedProcess(command, args = [], {
       resolveContained({
         pid: workerPid,
         processIdentity,
+        hostPid,
+        hostProcessIdentity,
         creationTime,
         imagePath,
         jobVerified: true,
@@ -612,6 +626,8 @@ export function spawnWindowsManagedProcess(command, args = [], {
     hostProcess: host,
     get pid() { return workerPid; },
     get processIdentity() { return processIdentity; },
+    get hostPid() { return hostPid; },
+    get hostProcessIdentity() { return hostProcessIdentity; },
     get creationTime() { return creationTime; },
     get imagePath() { return imagePath; },
     get treeVerifiedAbsent() { return treeVerifiedAbsent; },

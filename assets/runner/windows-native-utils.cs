@@ -731,7 +731,15 @@ namespace PlanAndRun
                     return new Dictionary<string, object> { { "ok", false }, { "code", "EIO" }, { "win32_error", err }, { "message", new Win32Exception(err).Message } };
                 }
 
-                return new Dictionary<string, object> { { "ok", true }, { "path", full } };
+                string fileId = string.Format("{0:x8}:{1:x8}:{2:x8}", info.VolumeSerialNumber, info.FileIndexHigh, info.FileIndexLow);
+                ulong fileIndex = ((ulong)info.FileIndexHigh << 32) | info.FileIndexLow;
+                return new Dictionary<string, object>
+                {
+                    { "ok", true },
+                    { "path", full },
+                    { "file_id", fileId },
+                    { "file_index", fileIndex.ToString() }
+                };
             }
             finally
             {

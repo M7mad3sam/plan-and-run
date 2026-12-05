@@ -212,24 +212,29 @@ function acquireLock(plan, ownSession) {
     if (fs.existsSync(file)) {
       const owner = readJson(file);
       if (owner.hostname !== os.hostname() || !Number.isSafeInteger(owner.pid) || owner.pid <= 1 || !owner.token
-          || (owner.worker_pid !== null && owner.worker_pid !== undefined && (!Number.isSafeInteger(owner.worker_pid) || owner.worker_pid <= 1))) {
+          || (owner.worker_pid !== null && owner.worker_pid !== undefined && (!Number.isSafeInteger(owner.worker_pid) || owner.worker_pid <= 1))
+          || (owner.worker_host_pid !== null && owner.worker_host_pid !== undefined && (!Number.isSafeInteger(owner.worker_host_pid) || owner.worker_host_pid <= 1))) {
         throw new Error(`Unrecognized lock; inspect ${file}`);
       }
-      if (isLockOwnerOrWorkerActive(owner)) throw new Error(`Another runner or its worker is still active (runner ${owner.pid}, worker ${owner.worker_pid || 'none'}).`);
+      if (isLockOwnerOrWorkerActive(owner)) throw new Error(`Another runner or its worker is still active (runner ${owner.pid}, worker ${owner.worker_pid || 'none'}${owner.worker_host_pid ? `, host ${owner.worker_host_pid}` : ''}).`);
       fs.unlinkSync(file);
     }
     const selfIdentity = process.platform === 'win32' ? queryProcessIdentity(process.pid) : null;
     if (process.platform === 'win32' && !selfIdentity) throw new Error('Could not establish current runner process birth identity; refusing to acquire lock.');
-    const owner = { pid: process.pid, ...(selfIdentity ? { process_identity: selfIdentity } : {}), worker_pid: null, ...(selfIdentity ? { worker_process_identity: null } : {}), hostname: os.hostname(), token: randomUUID(), runtime_directory: snapshotRuntime().directory };
+    const owner = { pid: process.pid, ...(selfIdentity ? { process_identity: selfIdentity } : {}), worker_pid: null, ...(selfIdentity ? { worker_process_identity: null, worker_host_pid: null, worker_host_process_identity: null } : {}), hostname: os.hostname(), token: randomUUID(), runtime_directory: snapshotRuntime().directory };
     writePrivateFileExclusive(file, JSON.stringify(owner));
     return {
       file, token: owner.token,
-      worker(pid, workerIdentity = null) {
+      worker(pid, workerIdentity = null, hostPid = null, hostIdentity = null) {
         owner.worker_pid = pid;
         if (process.platform === 'win32' || workerIdentity) owner.worker_process_identity = pid ? workerIdentity : null;
+        if (process.platform === 'win32' || hostPid || hostIdentity) {
+          owner.worker_host_pid = hostPid || null;
+          owner.worker_host_process_identity = hostPid ? hostIdentity : null;
+        }
         atomicJson(file, owner);
       },
-      release() { if (isWorkerTreeActive(owner.worker_pid, owner.worker_process_identity)) throw new Error('Owned worker cleanup remains unresolved; preserving runner lock.'); withLockGuard(plan, () => { if (readJson(file).token !== owner.token) throw new Error('Lock ownership changed.'); fs.unlinkSync(file); }); }
+      release() { if (isWorkerTreeActive(owner.worker_pid, owner.worker_process_identity, owner.worker_host_pid, owner.worker_host_process_identity)) throw new Error('Owned worker cleanup remains unresolved; preserving runner lock.'); withLockGuard(plan, () => { if (readJson(file).token !== owner.token) throw new Error('Lock ownership changed.'); fs.unlinkSync(file); }); }
     };
   });
 }
@@ -368,7 +373,7 @@ async function runAttempt({ plan, options, step, entry, attemptId, lock, signal,
     if (process.platform === 'win32') {
       const contained = await managed.contained;
       try {
-        lock.worker(contained.pid || null, contained.processIdentity || null);
+        lock.worker(contained.pid || null, contained.processIdentity || null, contained.hostPid || null, contained.hostProcessIdentity || null);
       } catch (lockError) {
         managed.abortBeforeResume();
         throw lockError;
@@ -398,7 +403,7 @@ async function runAttempt({ plan, options, step, entry, attemptId, lock, signal,
       if (managed?.pid) {
         if (!await managed.waitTreeAbsent(3000)) throw new Error('Owned worker process group survived cleanup; inspect retained runner lock.');
       }
-      lock.worker(null, null);
+      lock.worker(null, null, null, null);
     } catch (error) { cleanupError = error; }
     finally { fs.closeSync(outFd); fs.closeSync(errFd); progress.stop(code); }
     if (cleanupError) throw cleanupError;
