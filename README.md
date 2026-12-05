@@ -31,8 +31,8 @@ The default mode validates completion records and declared checks. Strict mode a
 
 ## Requirements
 
-- macOS, Linux, or **Windows through WSL2**. See the [Windows setup and PowerShell launcher](references/windows.md). Native Windows Node.js execution is not supported.
-- Node.js **22.13+** and Git. No npm dependencies are required for the core runner or test suite.
+- macOS, Linux, or **Windows** (native Node.js for foreground and unattended background legacy-mode workflows, or **WSL2** for strict Linux acceptance adapters). See the [Windows guide](references/windows.md).
+- Node.js **22.13+** and Git (plus built-in Windows PowerShell 5.1 in `FullLanguage` mode on native Windows). No npm dependencies are required for the core runner or test suite.
 - Codex CLI with local authentication that the preflight probe supports. The CLI contract was checked against **0.167.0**.
 - A target Git repository with an existing commit.
 
@@ -52,9 +52,9 @@ This demonstrates selected-range resume, not interrupted-worker recovery, automa
 
 ## Install the skill
 
-On Windows, follow the [WSL2 setup](references/windows.md) and run the shell commands inside your Linux distribution.
+Clone into your user skill directory. Both commands refuse to replace an existing installation, including a symlink.
 
-Clone into your user skill directory. This command refuses to replace an existing installation, including a symlink:
+**macOS, Linux, or WSL2:**
 
 ```sh
 (
@@ -68,6 +68,19 @@ Clone into your user skill directory. This command refuses to replace an existin
   git clone https://github.com/aelkayesh/plan-and-run.git "$plan_and_run_dir"
 )
 ```
+
+**Native Windows (PowerShell):**
+
+```powershell
+$planAndRunDir = Join-Path $HOME '.agents\skills\plan-and-run'
+if (Test-Path -LiteralPath $planAndRunDir) {
+  throw "Already exists: $planAndRunDir. Review it before installing."
+}
+New-Item -ItemType Directory -Force -Path (Split-Path $planAndRunDir) | Out-Null
+git clone https://github.com/aelkayesh/plan-and-run.git $planAndRunDir
+```
+
+See the [Windows guide](references/windows.md) for native Windows prerequisites (including running outside the Codex workspace sandbox so `.codex-plan-runner` NTFS ACLs and local Codex login use your signed-in account) or for WSL2 when you need strict Linux acceptance adapters.
 
 Start a new Codex session in your target project, then ask:
 
@@ -123,7 +136,7 @@ Accepted packages are skipped; pending work and retry budgets are retained. Use 
 
 The default rate-limit retry budget is eight; transport retries are also bounded. `--max-rate-retries 0` explicitly opts into unlimited rate retries. Cooldowns and spent budgets survive restart. Exhaustion stops with diagnostics; it does not silently reset the budget or switch providers.
 
-Foreground execution is the default. `launch` is an explicit background option with owned process cleanup; see [commands and recovery](references/runner-contract.md). On macOS it inhibits idle sleep while running. It does not install a service or promise survival across reboot, poweroff or closed-lid sleep.
+Foreground execution is the default. `launch` is an explicit background option with owned process cleanup; see [commands and recovery](references/runner-contract.md). On macOS it inhibits idle sleep while running; on native Windows it uses Win32 Job Objects and a disabled-mode wake journal. It does not install a service or promise survival across reboot, poweroff or closed-lid sleep.
 
 Keep `.codex-plan-runner/` private. Raw logs can contain source and tool output; redaction is best effort. Generated plans and handoffs may also contain private details, so review them before publishing. Host-check environment scrubbing is not a security sandbox. A local coding request does not authorize deployment, external messages or unrelated paid calls.
 
@@ -137,6 +150,6 @@ npm run demo
 npm test
 ```
 
-The suite uses temporary repositories and fake Codex workers; it does not call a model. CI covers Node 22 and 24 on macOS/Linux, plus native Windows tests for the PowerShell WSL2 launcher. Launcher tests use a fake WSL executable; they do not establish a complete WSL2 feature run. Consult the actual CI runs for results on a specific revision.
+The suite uses temporary repositories and fake Codex workers; it does not call a model. CI covers the full test suite on Node 22 and 24 on macOS and Linux, plus native Windows CI on Node 22 and 24 running `npm run check`, `npm run demo`, the PowerShell WSL2 launcher tests (with a fake `wsl.exe`), and the native Windows and portable test suites (see [Windows CI scope and POSIX-specific tests](references/windows.md#limits-and-verification)). Consult the actual CI runs for results on a specific revision.
 
 Useful feedback is a small reproducible case: a plan that did not resume as expected, a misleading diagnostic, or a missing adapter with a concrete use case. See [contributing](CONTRIBUTING.md), [security](SECURITY.md), [release notes](CHANGELOG.md) and the [full execution contract](references/runner-contract.md).

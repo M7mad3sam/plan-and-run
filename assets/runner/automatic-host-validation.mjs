@@ -6,7 +6,7 @@ import { statePath, isolatedEnvironment } from './host-validation.mjs';
 import { canonicalPath, ensurePrivateDirectory, openPrivateFileForWrite, writeAtomicPrivateFile, writePrivateFileExclusive } from './platform-fs.mjs';
 import { inspectSavedProcessOwnership, probeProcessPresence, probeManagedGroupAbsent, reapManagedGroup, signalManagedGroup, spawnManagedProcess } from './platform-process.mjs';
 
-const HELPER = fileURLToPath(new URL('./host-validation-helper.mjs', import.meta.url));
+const HELPER = process.platform === 'win32' ? canonicalPath(fileURLToPath(new URL('./host-validation-helper.mjs', import.meta.url))) : fileURLToPath(new URL('./host-validation-helper.mjs', import.meta.url));
 const RECIPES = new Set(['npm-checks']);
 const UUID = /^[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}$/;
 const sleep = ms => new Promise(resolve => setTimeout(resolve, ms));

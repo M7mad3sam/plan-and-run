@@ -21,7 +21,7 @@ import {
 const hash = bytes => createHash('sha256').update(bytes).digest('hex');
 const sleep = ms => new Promise(resolve => setTimeout(resolve, ms));
 const HASH = /^[a-f0-9]{64}$/;
-const UNSUPPORTED_WINDOWS_COMMANDS = new Set(['launch', 'logs', 'stop']);
+const UNSUPPORTED_WINDOWS_COMMANDS = new Set();
 
 export { quoteWin32Arg, formatWin32CommandLine };
 
@@ -39,14 +39,14 @@ export function preflightPlatformCapabilities({ root, stateDir, command, capabil
   if (isWindowsCommandUnsupported(command)) {
     errors.push({
       kind: 'platform',
-      message: `Command '${command}' (unattended background execution) is not yet enabled on native Windows in Phase 1; use foreground preflight/start/resume/status.`,
+      message: `Command '${command}' is not yet enabled on native Windows.`,
     });
   }
   const unsupportedCapabilities = [...new Set(capabilities.filter(Boolean))];
   if (unsupportedCapabilities.length) {
     errors.push({
       kind: 'platform',
-      message: `Strict acceptance capabilities (${unsupportedCapabilities.join(', ')}) are not yet supported on native Windows in Phase 1; use legacy receipt mode.`,
+      message: `Strict acceptance capabilities (${unsupportedCapabilities.join(', ')}) are not yet supported on native Windows; use legacy receipt mode.`,
     });
   }
   const probeRoot = stateDir && fs.existsSync(stateDir)
@@ -141,12 +141,23 @@ export function inspectSavedProcessOwnership(pid, expectedIdentity = null) {
   return 'live-owned';
 }
 
-export function isWorkerTreeActive(workerPid, expectedIdentity = null) {
-  if (!workerPid) return false;
+export function isWorkerTreeActive(workerPid, expectedIdentity = null, hostPid = null, hostIdentity = null) {
   if (process.platform === 'win32') {
-    const status = inspectSavedProcessOwnership(workerPid, expectedIdentity);
-    return status === 'live-owned' || status === 'unresolved';
+    if (workerPid) {
+      const status = inspectSavedProcessOwnership(workerPid, expectedIdentity);
+      if (status === 'live-owned' || status === 'unresolved') return true;
+      // An absent or reused worker leader PID does not independently prove
+      // descendants have exited; require a verifiable Job Object host identity
+      // to establish that cleanup completed.
+      if (!hostPid) return true;
+    }
+    if (hostPid) {
+      const hostStatus = inspectSavedProcessOwnership(hostPid, hostIdentity);
+      if (hostStatus === 'live-owned' || hostStatus === 'unresolved') return true;
+    }
+    return false;
   }
+  if (!workerPid) return false;
   return isProcessAlive(workerPid) || isManagedGroupAlive(workerPid);
 }
 
@@ -155,7 +166,12 @@ export function isLockOwnerOrWorkerActive(owner) {
   if (process.platform === 'win32') {
     const runnerStatus = inspectSavedProcessOwnership(owner.pid, owner.process_identity);
     if (runnerStatus === 'live-owned' || runnerStatus === 'unresolved') return true;
-    return isWorkerTreeActive(owner.worker_pid, owner.worker_process_identity);
+    return isWorkerTreeActive(
+      owner.worker_pid,
+      owner.worker_process_identity,
+      owner.worker_host_pid,
+      owner.worker_host_process_identity,
+    );
   }
   return isProcessAlive(owner.pid) || isWorkerTreeActive(owner.worker_pid);
 }
@@ -268,7 +284,9 @@ export function spawnManagedProcess(command, args, {
     child,
     get pid() { return child.pid; },
     get processIdentity() { return null; },
-    contained: Promise.resolve({ pid: child.pid, processIdentity: null, jobVerified: true }),
+    get hostPid() { return null; },
+    get hostProcessIdentity() { return null; },
+    contained: Promise.resolve({ pid: child.pid, processIdentity: null, hostPid: null, hostProcessIdentity: null, jobVerified: true }),
     resume() {},
     abortBeforeResume() { signalTree('SIGKILL'); },
     signalTree,

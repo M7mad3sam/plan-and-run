@@ -26,7 +26,7 @@ import { ensureAcceptance, acceptanceMappingPath, acceptanceReviewSchema, accept
 import { canonicalPath, ensurePrivateDirectory, enforcePrivateDirectoryPermissions, openPrivateFileForWrite, writeAtomicPrivateFile, writePrivateFileExclusive } from './platform-fs.mjs';
 import { isSupportedRuntimePlatform, isWindowsCommandUnsupported, preflightPlatformCapabilities, isLockOwnerOrWorkerActive, isWorkerTreeActive, queryProcessIdentity, spawnManagedProcess } from './platform-process.mjs';
 
-const runtimeDirectory = path.dirname(fileURLToPath(import.meta.url));
+const runtimeDirectory = process.platform === 'win32' ? canonicalPath(path.dirname(fileURLToPath(import.meta.url))) : path.dirname(fileURLToPath(import.meta.url));
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 const HELP = `Run a prepared software plan through Codex, one package at a time.
 
@@ -147,11 +147,23 @@ function inside(root, relative) {
   // Check the nearest existing ancestor as well, so symlink parents cannot escape.
   let ancestor = file;
   while (!fs.existsSync(ancestor)) ancestor = path.dirname(ancestor);
-  const real = canonicalPath(ancestor);
+  let real;
+  try { real = canonicalPath(ancestor); }
+  catch (error) {
+    if (process.platform === 'win32' && (error.code === 'EPERM' || error.code === 'EACCES')
+        && (ancestor.includes('.codex-plan-runner') || relative.includes('.codex-plan-runner'))) {
+      throw Object.assign(new Error(
+        `${error.message} — Access to .codex-plan-runner was denied by its owner-only NTFS ACL. `
+        + 'This typically happens when .codex-plan-runner was created under a different Windows user or Codex workspace sandbox SID. '
+        + 'Run plan-and-run outside the Codex workspace sandbox under your signed-in Windows account (inspect and remove any sandbox-owned .codex-plan-runner from the account that created it).',
+      ), { code: error.code, path: ancestor, cause: error });
+    }
+    throw error;
+  }
   if (real !== root && !real.startsWith(root + path.sep)) throw new Error(`Symlink escapes repository: ${relative}`);
   return file;
 }
-function git(root, ...args) { return execFileSync('git', ['-C', root, ...args], { encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] }).trim(); }
+function git(root, ...args) { return execFileSync('git', ['-C', root, ...args], { encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'], windowsHide: true }).trim(); }
 function source(root) { return { head: git(root, 'rev-parse', 'HEAD'), branch: git(root, 'branch', '--show-current'), dirty: Boolean(git(root, 'status', '--porcelain')) }; }
 
 export function loadPlan(options) {
@@ -199,22 +211,30 @@ function acquireLock(plan, ownSession) {
     const file = path.join(plan.stateDir, 'runner.lock');
     if (fs.existsSync(file)) {
       const owner = readJson(file);
-      if (owner.hostname !== os.hostname() || !Number.isInteger(owner.pid) || !owner.token) throw new Error(`Unrecognized lock; inspect ${file}`);
-      if (isLockOwnerOrWorkerActive(owner)) throw new Error(`Another runner or its worker is still active (runner ${owner.pid}, worker ${owner.worker_pid || 'none'}).`);
+      if (owner.hostname !== os.hostname() || !Number.isSafeInteger(owner.pid) || owner.pid <= 1 || !owner.token
+          || (owner.worker_pid !== null && owner.worker_pid !== undefined && (!Number.isSafeInteger(owner.worker_pid) || owner.worker_pid <= 1))
+          || (owner.worker_host_pid !== null && owner.worker_host_pid !== undefined && (!Number.isSafeInteger(owner.worker_host_pid) || owner.worker_host_pid <= 1))) {
+        throw new Error(`Unrecognized lock; inspect ${file}`);
+      }
+      if (isLockOwnerOrWorkerActive(owner)) throw new Error(`Another runner or its worker is still active (runner ${owner.pid}, worker ${owner.worker_pid || 'none'}${owner.worker_host_pid ? `, host ${owner.worker_host_pid}` : ''}).`);
       fs.unlinkSync(file);
     }
     const selfIdentity = process.platform === 'win32' ? queryProcessIdentity(process.pid) : null;
     if (process.platform === 'win32' && !selfIdentity) throw new Error('Could not establish current runner process birth identity; refusing to acquire lock.');
-    const owner = { pid: process.pid, ...(selfIdentity ? { process_identity: selfIdentity } : {}), worker_pid: null, ...(selfIdentity ? { worker_process_identity: null } : {}), hostname: os.hostname(), token: randomUUID(), runtime_directory: snapshotRuntime().directory };
+    const owner = { pid: process.pid, ...(selfIdentity ? { process_identity: selfIdentity } : {}), worker_pid: null, ...(selfIdentity ? { worker_process_identity: null, worker_host_pid: null, worker_host_process_identity: null } : {}), hostname: os.hostname(), token: randomUUID(), runtime_directory: snapshotRuntime().directory };
     writePrivateFileExclusive(file, JSON.stringify(owner));
     return {
       file, token: owner.token,
-      worker(pid, workerIdentity = null) {
+      worker(pid, workerIdentity = null, hostPid = null, hostIdentity = null) {
         owner.worker_pid = pid;
         if (process.platform === 'win32' || workerIdentity) owner.worker_process_identity = pid ? workerIdentity : null;
+        if (process.platform === 'win32' || hostPid || hostIdentity) {
+          owner.worker_host_pid = hostPid || null;
+          owner.worker_host_process_identity = hostPid ? hostIdentity : null;
+        }
         atomicJson(file, owner);
       },
-      release() { if (isWorkerTreeActive(owner.worker_pid, owner.worker_process_identity)) throw new Error('Owned worker cleanup remains unresolved; preserving runner lock.'); withLockGuard(plan, () => { if (readJson(file).token !== owner.token) throw new Error('Lock ownership changed.'); fs.unlinkSync(file); }); }
+      release() { if (isWorkerTreeActive(owner.worker_pid, owner.worker_process_identity, owner.worker_host_pid, owner.worker_host_process_identity)) throw new Error('Owned worker cleanup remains unresolved; preserving runner lock.'); withLockGuard(plan, () => { if (readJson(file).token !== owner.token) throw new Error('Lock ownership changed.'); fs.unlinkSync(file); }); }
     };
   });
 }
@@ -353,7 +373,7 @@ async function runAttempt({ plan, options, step, entry, attemptId, lock, signal,
     if (process.platform === 'win32') {
       const contained = await managed.contained;
       try {
-        lock.worker(contained.pid || null, contained.processIdentity || null);
+        lock.worker(contained.pid || null, contained.processIdentity || null, contained.hostPid || null, contained.hostProcessIdentity || null);
       } catch (lockError) {
         managed.abortBeforeResume();
         throw lockError;
@@ -383,7 +403,7 @@ async function runAttempt({ plan, options, step, entry, attemptId, lock, signal,
       if (managed?.pid) {
         if (!await managed.waitTreeAbsent(3000)) throw new Error('Owned worker process group survived cleanup; inspect retained runner lock.');
       }
-      lock.worker(null, null);
+      lock.worker(null, null, null, null);
     } catch (error) { cleanupError = error; }
     finally { fs.closeSync(outFd); fs.closeSync(errFd); progress.stop(code); }
     if (cleanupError) throw cleanupError;
@@ -427,7 +447,7 @@ function completedOutcome(plan, step, resultFile, role = 'worker') {
       // Do not follow escapes/symlinks while recording the transport outcome.
       try {
         const target = inside(plan.root, result.checkpoint_file);
-        outcome.checkpoint_sha256 = fs.lstatSync(target, { throwIfNoEntry: false })?.isFile() && fs.realpathSync(target) === target ? optional(result.checkpoint_file) : null;
+        outcome.checkpoint_sha256 = fs.lstatSync(target, { throwIfNoEntry: false })?.isFile() && canonicalPath(target) === target ? optional(result.checkpoint_file) : null;
       } catch { outcome.checkpoint_sha256 = null; }
     }
   }
@@ -561,19 +581,19 @@ async function execute(argv, lifecycle = {}) {
   const output = value => console.log(publicProjection(value));
   if (options.help) { output(HELP); return 0; }
   if (isWindowsCommandUnsupported(options.command)) {
-    throw new Error(`Command '${options.command}' (unattended background execution) is not yet enabled on native Windows in Phase 1; use foreground preflight, start, resume, status, or dry-run.`);
+    throw new Error(`Command '${options.command}' is not yet enabled on native Windows.`);
   }
   if ((process.env.CODEX_PLAN_WORKER === '1' || process.env.CODEX_RECOVERY_SUPERVISOR === '1') && !['status', 'dry-run'].includes(options.command)) {
     throw new Error('Worker recursion denied: bounded workers and recovery supervisors may inspect status/dry-run only; runner execution, host recipes and runtime reconciliation belong to the parent operator.');
   }
   if (['logs','stop'].includes(options.command)) {
-    const root = fs.realpathSync(options.repo), manifest = readJson(inside(root, options.manifest));
+    const root = canonicalPath(options.repo), manifest = readJson(inside(root, options.manifest));
     if (!/^[a-z0-9-]+$/.test(manifest.plan_id)) throw new Error('Invalid plan identity.');
     const stateDir = secureStatePath(root, path.join(root, '.codex-plan-runner', manifest.plan_id));
     const file = sessionFor(root, stateDir, options.session, latestBackground);
     if (!file) throw new Error('No recorded background session.');
     if (options.command === 'logs') { output(backgroundLogs(file)); return 0; }
-    const stopped = await stopBackground(file, {timeoutMs:15000});
+    const stopped = await stopBackground(file, { timeoutMs: process.platform === 'win32' ? 30000 : 15000 });
     output(options.json ? JSON.stringify(publicProjection(stopped)) : `Background ${stopped.id}: ${stopped.phase}; cleanup verified; result ${stopped.result_file || file}`);
     return 0;
   }
@@ -660,11 +680,19 @@ async function execute(argv, lifecycle = {}) {
     const result = await preflightRange({manifest:plan.manifest,state:plan.state,options,requirements,
       isManual: step => step.manual,
       verifyCompleted: step => verifyCompleted(plan, step),
-      capabilityProbe: request => { const probe=preflightAcceptanceCapabilities({root:plan.root,...request}); if (probe?.passed===false || probe?.ready===false || probe?.blockers?.length) throw new Error(`Fixed capability preflight failed: ${(probe.blockers || []).join('; ')}`); return {...probe,ready:true}; },
+      capabilityProbe: request => {
+        if (process.platform === 'win32') {
+          const names = [...new Set((request.gates || []).map(gate => gate.capability).filter(Boolean))].join(', ');
+          throw new Error(`Strict acceptance capabilities (${names || 'strict'}) are not yet supported on native Windows; use legacy receipt mode.`);
+        }
+        const probe=preflightAcceptanceCapabilities({root:plan.root,...request}); if (probe?.passed===false || probe?.ready===false || probe?.blockers?.length) throw new Error(`Fixed capability preflight failed: ${(probe.blockers || []).join('; ')}`); return {...probe,ready:true};
+      },
       authProbe: () => probeLocalAuthentication({codexBin:options.codexBin,profile:options.profile,root:plan.root})});
     const version=process.versions.node.split('.').map(Number);
     if (!isSupportedRuntimePlatform() || version[0]<22 || version[0]===22 && version[1]<13) { result.errors.push({kind:'runtime',message:'Requires macOS, Linux, or Windows and Node.js 22.13 or later.'}); result.ready=false; }
-    const platformCheck = preflightPlatformCapabilities({ root: plan.root, stateDir: plan.stateDir, command: options.command, capabilities: result.capabilities.map(item => item.capability) });
+    const reportedCapabilities = new Set(result.errors.filter(item => item.kind === 'capability' && item.capability).map(item => item.capability));
+    const unreportedCapabilities = result.capabilities.map(item => item.capability).filter(cap => !reportedCapabilities.has(cap));
+    const platformCheck = preflightPlatformCapabilities({ root: plan.root, stateDir: plan.stateDir, command: options.command, capabilities: unreportedCapabilities });
     if (!platformCheck.ok) { result.errors.push(...platformCheck.errors); result.ready = false; }
     if (plan.fingerprint() !== plan.planHash || snapshotRuntime().hash !== runtime.hash) throw new Error('Plan/runtime changed during preflight.');
     if (plan.state.recovery?.dependency_hash && snapshotDependencies(plan.root).sha256 !== plan.state.recovery.dependency_hash) throw new Error('Installed dependency identity changed since migration.');
@@ -675,8 +703,19 @@ async function execute(argv, lifecycle = {}) {
   if (['start','resume','launch','preflight'].includes(options.command)) {
     readiness = await preflight();
     if (options.command === 'preflight' || !readiness.ready) {
-      const report = writeCommandReport(plan, 'preflight', {...readiness,next_action:readiness.errors.length ? 'Resolve the listed prerequisites, then repeat the same range.' : readiness.stops_at ? `Resolve the manual boundary at ${readiness.stops_at} separately.` : 'Launch the reviewed selected range.'});
-      output(options.json ? JSON.stringify(publicProjection(report)) : `Preflight ${report.ready ? 'ready' : 'blocked'}: plan=${plan.manifest.plan_id}; range=${report.selected.join(',')}; capabilities=${report.capabilities.map(x=>x.capability).join(',') || 'legacy receipts'}; result=${report.report_file}\n${report.errors.map(x=>x.message).join('\n')}\nNext: ${report.next_action}`);
+      const stateRoot = path.join(plan.root, '.codex-plan-runner');
+      const skipWindowsAuthStateCreation = process.platform === 'win32'
+        && !readiness.ready
+        && readiness.errors.some(item => item.kind === 'authentication')
+        && !fs.existsSync(stateRoot);
+      const nextAction = skipWindowsAuthStateCreation
+        ? 'Resolve local authentication (on Windows, run outside the Codex workspace sandbox under your signed-in Windows account so local auth and .codex-plan-runner NTFS ACLs use your real SID), then repeat the same range.'
+        : readiness.errors.length ? 'Resolve the listed prerequisites, then repeat the same range.' : readiness.stops_at ? `Resolve the manual boundary at ${readiness.stops_at} separately.` : 'Launch the reviewed selected range.';
+      const body = { ...readiness, next_action: nextAction };
+      const report = skipWindowsAuthStateCreation
+        ? publicProjection({ schema_version: 1, id: randomUUID(), kind: 'preflight', plan_id: plan.manifest.plan_id, recorded_at: new Date().toISOString(), ...body, report_file: null })
+        : writeCommandReport(plan, 'preflight', body);
+      output(options.json ? JSON.stringify(publicProjection(report)) : `Preflight ${report.ready ? 'ready' : 'blocked'}: plan=${plan.manifest.plan_id}; range=${report.selected.join(',')}; capabilities=${report.capabilities.map(x=>x.capability).join(',') || 'legacy receipts'}; result=${report.report_file || 'not written (authentication failed before state creation)'}\n${report.errors.map(x=>x.message).join('\n')}\nNext: ${report.next_action}`);
       return report.ready ? 0 : 2;
     }
     if (options.command === 'launch') {
@@ -1433,7 +1472,7 @@ export async function main(argv = process.argv.slice(2), lifecycle = {}) {
       const options = parseOptions(argv);
       if (options.command==='status' && options.json) { console.log(JSON.stringify(publicProjection({schema_version:1,phase:'needs-attention',reason:error.message,next_action:'Inspect saved identity and source without changing state.'}))); return 2; }
       if (['launch','preflight','start','resume','stop'].includes(options.command) && process.env.CODEX_PLAN_WORKER !== '1' && process.env.CODEX_RECOVERY_SUPERVISOR !== '1') {
-        const root = fs.realpathSync(options.repo), manifest = readJson(inside(root,options.manifest));
+        const root = canonicalPath(options.repo), manifest = readJson(inside(root,options.manifest));
         if (/^[a-z0-9-]+$/.test(manifest.plan_id)) {
           const report = writeCommandReport({root,manifest,stateDir:path.join(root,'.codex-plan-runner',manifest.plan_id)},'blocked',{ready:false,phase:'needs-attention',selected:selection({manifest},options).map(step=>step.id),requested:{step:options.step||null,from:options.from||null,to:options.to||null,session:options.session||null},capability_readiness:'not established; startup guard failed',reason:error.message,next_action:'Inspect the reported prerequisite or ownership mismatch; preserve saved work and repeat the same command.'});
           error.message = `${error.message}\nDurable report: ${report.report_file}`;
