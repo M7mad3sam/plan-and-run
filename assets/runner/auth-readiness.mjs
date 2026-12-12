@@ -287,7 +287,11 @@ export function probeLocalAuthentication({codexBin='codex',profile,root=process.
     check(!result.error && result.status === 0,
       result.error?.code === 'ETIMEDOUT' ? 'Local Codex login status timed out; inspect local authentication before retrying.' : 'Local Codex login status failed; inspect the selected authentication and CLI configuration before retrying.');
     const output = `${result.stdout || ''}\n${result.stderr || ''}`;
-    const method = /Logged in using ChatGPT/i.test(output) ? 'chatgpt' : /Logged in using (?:an? )?API key/i.test(output) ? 'api' : null;
+    // Codex 0.177 reports configured API-key presence, explicitly deferring
+    // authentication to the first request. This probe likewise establishes
+    // local presence only, after the successful status exit above.
+    const apiConfigured = /^API key configured - \S[^\r\n]*$/mi.test(output);
+    const method = /Logged in using ChatGPT/i.test(output) ? 'chatgpt' : /Logged in using (?:an? )?API key/i.test(output) || apiConfigured ? 'api' : null;
     check(method && (!config.forced_login_method || config.forced_login_method === method), 'Local Codex login status did not confirm the selected authentication method.');
     return {...base,ready:true,method:`stored-${method}`,message:'Codex confirms local stored authentication; remote authorization is unverified.',next_action:'Continue with the selected provider.'};
   } catch (error) {
