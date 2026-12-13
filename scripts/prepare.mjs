@@ -78,7 +78,7 @@ async function canonicalRepo(input) {
   if (!(await fs.stat(repo)).isDirectory()) fail('--repo must name a Git repository root.');
   const env = { ...process.env, GIT_OPTIONAL_LOCKS: '0' };
   for (const key of ['GIT_DIR', 'GIT_WORK_TREE', 'GIT_INDEX_FILE', 'GIT_COMMON_DIR', 'GIT_OBJECT_DIRECTORY', 'GIT_ALTERNATE_OBJECT_DIRECTORIES']) delete env[key];
-  const git = (...args) => execFileSync('git', ['-C', repo, 'rev-parse', ...args], { encoding: 'utf8', env, stdio: ['ignore', 'pipe', 'pipe'] }).trim();
+  const git = (...args) => execFileSync('git', ['-C', repo, 'rev-parse', ...args], { encoding: 'utf8', env, stdio: ['ignore', 'pipe', 'pipe'], windowsHide: true }).trim();
   try {
     if (git('--is-inside-work-tree') !== 'true') fail('--repo must be a Git working-tree root.');
     if (canonicalPath(git('--show-toplevel')) !== repo) fail('--repo must name the Git root, not a subdirectory.');

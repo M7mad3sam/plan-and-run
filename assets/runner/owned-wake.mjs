@@ -3,7 +3,7 @@ import path from 'node:path';
 import { randomUUID } from 'node:crypto';
 import childProcess from 'node:child_process';
 import { backgroundProcessIdentity } from './background-ownership.mjs';
-import { assertNoSymlinkComponents, ensurePrivateDirectory, isPrivateFileMode, openPrivateFileForWrite } from './platform-fs.mjs';
+import { assertNoSymlinkComponents, canonicalPath, ensurePrivateDirectory, isPrivateFileMode, openPrivateFileForWrite } from './platform-fs.mjs';
 
 // A lease belongs to this live controller. Signals use only its ChildProcess.
 const HELPER = '/usr/bin/caffeinate';
@@ -35,7 +35,7 @@ function journalWriter(root, file, identity) {
   const verify = () => {
     parents();
     const stat = fs.lstatSync(file, { throwIfNoEntry: false });
-    if (!stat?.isFile() || stat.nlink !== 1 || !isPrivateFileMode(stat)) throw failure('Wake journal is missing or is not a private unlinked regular file.', 'WAKE_JOURNAL');
+    if (!stat?.isFile() || stat.nlink !== 1 || !isPrivateFileMode(stat, file)) throw failure('Wake journal is missing or is not a private unlinked regular file.', 'WAKE_JOURNAL');
     if (stat.ino !== publishedIdentity?.inode || stat.dev !== publishedIdentity?.device) throw failure('Wake journal file ownership changed.', 'WAKE_JOURNAL');
     const bytes = fs.readFileSync(file, 'utf8');
     const saved = JSON.parse(bytes);
@@ -81,7 +81,7 @@ async function bounded(promise, ms) {
 
 export async function startOwnedWake({ root, journalFile, enabled = process.platform === 'darwin', onUnexpectedExit = () => {} }) {
   if (typeof enabled !== 'boolean' || typeof onUnexpectedExit !== 'function') throw new TypeError('Wake enabled and loss observer must have explicit boolean/function types.');
-  root = fs.realpathSync(root); journalFile = safePath(root, journalFile).file;
+  root = canonicalPath(root); journalFile = safePath(root, journalFile).file;
   if (enabled && process.platform !== 'darwin') throw new Error('Native idle-sleep inhibition is available here only on macOS.');
   ensurePrivateDirectory(path.dirname(journalFile));
   const record = { schema_version: 1, kind: 'background-wake', id: randomUUID(), owner_pid: process.pid,

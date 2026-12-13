@@ -185,6 +185,10 @@ namespace PlanAndRun
         private static extern uint GetFileAttributesW(string lpFileName);
 
         [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+        [return: MarshalAs(UnmanagedType.Bool)]
+        private static extern bool CreateDirectoryW(string lpPathName, IntPtr lpSecurityAttributes);
+
+        [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
         private static extern IntPtr CreateFileW(
             string lpFileName,
             uint dwDesiredAccess,
@@ -200,6 +204,13 @@ namespace PlanAndRun
 
         [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
         private static extern uint GetFinalPathNameByHandleW(IntPtr hFile, StringBuilder lpszFilePath, uint cchFilePath, uint dwFlags);
+
+        [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+        private static extern uint GetLongPathNameW(string lpszShortPath, StringBuilder lpszLongPath, uint cchBuffer);
+
+        [DllImport("kernel32.dll", SetLastError = true)]
+        [return: MarshalAs(UnmanagedType.Bool)]
+        private static extern bool SetFilePointerEx(IntPtr hFile, long liDistanceToMove, out long lpNewFilePointer, uint dwMoveMethod);
 
         [DllImport("kernel32.dll", SetLastError = true)]
         [return: MarshalAs(UnmanagedType.Bool)]
@@ -478,9 +489,57 @@ namespace PlanAndRun
             return result;
         }
 
+        private static string NormalizeDirectoryPath(string fullPath)
+        {
+            if (string.IsNullOrEmpty(fullPath)) return fullPath;
+            string root = Path.GetPathRoot(fullPath);
+            if (!string.IsNullOrEmpty(root) && string.Equals(fullPath, root, StringComparison.OrdinalIgnoreCase))
+                return fullPath;
+            return fullPath.TrimEnd('\\');
+        }
+
+        private static void AssertDirectoryHandleNotReparse(IntPtr hDir, string expectedFullPath)
+        {
+            BY_HANDLE_FILE_INFORMATION info;
+            if (!GetFileInformationByHandle(hDir, out info))
+                throw new Win32Exception(Marshal.GetLastWin32Error(), "GetFileInformationByHandle failed on private directory.");
+            if ((info.FileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) != 0 || (info.FileAttributes & FILE_ATTRIBUTE_DIRECTORY) == 0)
+                throw new IOException("REPARSE_POINT: Private directory is a reparse point or non-directory: " + expectedFullPath);
+            string finalPath = GetFinalPath(hDir);
+            if (string.IsNullOrEmpty(finalPath))
+                throw new IOException("Could not resolve canonical path from opened directory handle: " + expectedFullPath);
+            string expectedLongPath = GetLongPath(expectedFullPath);
+            if (!string.Equals(NormalizeDirectoryPath(finalPath), NormalizeDirectoryPath(expectedLongPath), StringComparison.OrdinalIgnoreCase))
+                throw new IOException("REPARSE_POINT: Private directory canonical path differs from requested path (parent reparse point/junction): " + expectedFullPath);
+        }
+
+        private static void AssertExistingDirectoryNotReparse(string existingDirPath)
+        {
+            string normalized = NormalizeDirectoryPath(Path.GetFullPath(existingDirPath));
+            IntPtr hDir = CreateFileW(
+                normalized,
+                READ_CONTROL,
+                FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                IntPtr.Zero,
+                OPEN_EXISTING,
+                FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT,
+                IntPtr.Zero);
+            if (hDir == INVALID_HANDLE_VALUE)
+                throw new Win32Exception(Marshal.GetLastWin32Error(), "Failed to open parent directory handle for reparse check: " + normalized);
+            try
+            {
+                AssertDirectoryHandleNotReparse(hDir, normalized);
+            }
+            finally
+            {
+                CloseHandle(hDir);
+            }
+        }
+
         private static void EnsurePrivateDir(string targetPath, bool recursive)
         {
-            string full = Path.GetFullPath(targetPath);
+            string full = NormalizeDirectoryPath(Path.GetFullPath(targetPath));
+            bool createdNonRecursive = false;
             if (recursive)
             {
                 var missing = new Stack<string>();
@@ -491,9 +550,10 @@ namespace PlanAndRun
                     if (attrs != INVALID_FILE_ATTRIBUTES)
                     {
                         if ((attrs & FILE_ATTRIBUTE_REPARSE_POINT) != 0)
-                            throw new IOException("Private directory ancestry contains a reparse point: " + cur);
+                            throw new IOException("REPARSE_POINT: Private directory ancestry contains a reparse point: " + cur);
                         if ((attrs & FILE_ATTRIBUTE_DIRECTORY) == 0)
                             throw new IOException("Private directory parent is not a directory: " + cur);
+                        AssertExistingDirectoryNotReparse(cur);
                         break;
                     }
                     missing.Push(cur);
@@ -507,15 +567,40 @@ namespace PlanAndRun
             }
             else
             {
-                uint attrs = GetFileAttributesW(full);
-                if (attrs != INVALID_FILE_ATTRIBUTES)
+                string parent = Path.GetDirectoryName(full);
+                if (!string.IsNullOrEmpty(parent))
                 {
-                    throw new IOException("EEXIST: directory already exists: " + full);
+                    AssertExistingDirectoryNotReparse(parent);
                 }
-                Directory.CreateDirectory(full, BuildOwnerOnlyDirectorySecurity());
+                byte[] sdBytes = BuildOwnerOnlyDirectorySecurity().GetSecurityDescriptorBinaryForm();
+                IntPtr sdPtr = Marshal.AllocHGlobal(sdBytes.Length);
+                IntPtr saPtr = Marshal.AllocHGlobal(Marshal.SizeOf(typeof(SECURITY_ATTRIBUTES)));
+                try
+                {
+                    Marshal.Copy(sdBytes, 0, sdPtr, sdBytes.Length);
+                    Marshal.StructureToPtr(new SECURITY_ATTRIBUTES
+                    {
+                        nLength = Marshal.SizeOf(typeof(SECURITY_ATTRIBUTES)),
+                        lpSecurityDescriptor = sdPtr,
+                        bInheritHandle = false
+                    }, saPtr, false);
+
+                    if (!CreateDirectoryW(full, saPtr))
+                    {
+                        int err = Marshal.GetLastWin32Error();
+                        if (err == 183) throw new IOException("EEXIST: directory already exists: " + full);
+                        throw new Win32Exception(err, "CreateDirectoryW failed for private directory: " + full);
+                    }
+                    createdNonRecursive = true;
+                }
+                finally
+                {
+                    Marshal.FreeHGlobal(saPtr);
+                    Marshal.FreeHGlobal(sdPtr);
+                }
             }
 
-            // Open handle to verify non-reparse directory and enforce owner-only DACL on the same handle.
+            // Open handle to verify non-reparse directory (including parent ancestry) and enforce owner-only DACL on the same handle.
             IntPtr hDir = CreateFileW(
                 full,
                 READ_CONTROL | WRITE_DAC,
@@ -526,24 +611,32 @@ namespace PlanAndRun
                 IntPtr.Zero);
             if (hDir == INVALID_HANDLE_VALUE)
                 throw new Win32Exception(Marshal.GetLastWin32Error(), "Failed to open created private directory handle.");
+            bool verifiedDir = false;
             try
             {
-                BY_HANDLE_FILE_INFORMATION info;
-                if (!GetFileInformationByHandle(hDir, out info))
-                    throw new Win32Exception(Marshal.GetLastWin32Error(), "GetFileInformationByHandle failed on private directory.");
-                if ((info.FileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) != 0 || (info.FileAttributes & FILE_ATTRIBUTE_DIRECTORY) == 0)
-                    throw new IOException("Private directory is a reparse point or non-directory.");
+                AssertDirectoryHandleNotReparse(hDir, full);
+                verifiedDir = true;
                 ApplyOwnerOnlyDaclToHandle(hDir, true);
+            }
+            catch
+            {
+                CloseHandle(hDir);
+                hDir = INVALID_HANDLE_VALUE;
+                if (createdNonRecursive && verifiedDir)
+                {
+                    try { Directory.Delete(full, false); } catch { }
+                }
+                throw;
             }
             finally
             {
-                CloseHandle(hDir);
+                if (hDir != INVALID_HANDLE_VALUE) CloseHandle(hDir);
             }
         }
 
         private static void EnforcePrivateDir(string targetPath)
         {
-            string full = Path.GetFullPath(targetPath);
+            string full = NormalizeDirectoryPath(Path.GetFullPath(targetPath));
             IntPtr hDir = CreateFileW(
                 full,
                 READ_CONTROL | WRITE_DAC,
@@ -556,11 +649,7 @@ namespace PlanAndRun
                 throw new Win32Exception(Marshal.GetLastWin32Error(), "Failed to open private directory handle.");
             try
             {
-                BY_HANDLE_FILE_INFORMATION info;
-                if (!GetFileInformationByHandle(hDir, out info))
-                    throw new Win32Exception(Marshal.GetLastWin32Error(), "GetFileInformationByHandle failed.");
-                if ((info.FileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) != 0 || (info.FileAttributes & FILE_ATTRIBUTE_DIRECTORY) == 0)
-                    throw new IOException("Private directory is a reparse point or non-directory.");
+                AssertDirectoryHandleNotReparse(hDir, full);
                 ApplyOwnerOnlyDaclToHandle(hDir, true);
             }
             finally
@@ -642,7 +731,15 @@ namespace PlanAndRun
                     return new Dictionary<string, object> { { "ok", false }, { "code", "EIO" }, { "win32_error", err }, { "message", new Win32Exception(err).Message } };
                 }
 
-                return new Dictionary<string, object> { { "ok", true }, { "path", full } };
+                string fileId = string.Format("{0:x8}:{1:x8}:{2:x8}", info.VolumeSerialNumber, info.FileIndexHigh, info.FileIndexLow);
+                ulong fileIndex = ((ulong)info.FileIndexHigh << 32) | info.FileIndexLow;
+                return new Dictionary<string, object>
+                {
+                    { "ok", true },
+                    { "path", full },
+                    { "file_id", fileId },
+                    { "file_index", fileIndex.ToString() }
+                };
             }
             finally
             {
@@ -652,20 +749,40 @@ namespace PlanAndRun
             }
         }
 
-        private static Dictionary<string, object> ReadOrVerifyPrivateFile(string filePath, bool readBytes, bool requireOwnerAcl)
+        private static string GetLongPath(string fullPath)
         {
+            var sb = new StringBuilder(32768);
+            uint len = GetLongPathNameW(fullPath, sb, (uint)sb.Capacity);
+            if (len == 0 || len >= sb.Capacity) return fullPath;
+            return sb.ToString(0, (int)len);
+        }
+
+        private static Dictionary<string, object> ReadOrVerifyPrivateFile(string filePath, bool readBytes, bool requireOwnerAcl, long offset = 0, int maxBytes = -1)
+        {
+            if (offset < 0)
+                return new Dictionary<string, object> { { "ok", false }, { "code", "EINVAL" }, { "message", "Read offset must be non-negative." } };
+
             string full = Path.GetFullPath(filePath);
-            IntPtr hFile = CreateFileW(
-                full,
-                (readBytes ? GENERIC_READ : 0) | READ_CONTROL,
-                FILE_SHARE_READ | FILE_SHARE_DELETE,
-                IntPtr.Zero,
-                OPEN_EXISTING,
-                FILE_FLAG_OPEN_REPARSE_POINT,
-                IntPtr.Zero);
+            IntPtr hFile = INVALID_HANDLE_VALUE;
+            int openErr = 0;
+            for (int attempt = 0; attempt < 10; attempt++)
+            {
+                hFile = CreateFileW(
+                    full,
+                    (readBytes ? GENERIC_READ : 0) | READ_CONTROL,
+                    FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                    IntPtr.Zero,
+                    OPEN_EXISTING,
+                    FILE_FLAG_OPEN_REPARSE_POINT,
+                    IntPtr.Zero);
+                if (hFile != INVALID_HANDLE_VALUE) break;
+                openErr = Marshal.GetLastWin32Error();
+                if (openErr != 5 && openErr != 32 && openErr != 303) break;
+                Thread.Sleep(15);
+            }
             if (hFile == INVALID_HANDLE_VALUE)
             {
-                int err = Marshal.GetLastWin32Error();
+                int err = openErr;
                 return new Dictionary<string, object>
                 {
                     { "ok", false },
@@ -693,15 +810,26 @@ namespace PlanAndRun
                 if (string.IsNullOrEmpty(finalPath))
                     return new Dictionary<string, object> { { "ok", false }, { "code", "FINAL_PATH_FAILED" }, { "message", "Could not resolve canonical path from opened handle." } };
 
+                // Verify the opened handle's canonical path matches the non-reparse full path
+                // (expanding 8.3 short names without following symlinks/junctions). This catches
+                // parent NTFS directory junctions even when callers skip a separate ancestry walk.
+                string expectedLongPath = GetLongPath(full);
+                if (!string.Equals(finalPath, expectedLongPath, StringComparison.OrdinalIgnoreCase))
+                    return new Dictionary<string, object> { { "ok", false }, { "code", "REPARSE_POINT" }, { "message", "Private artifact canonical path differs from requested path (parent reparse point/junction)." } };
+
                 string aclReason;
                 bool aclOk = VerifyHandleOwnerOnlyAcl(hFile, out aclReason);
                 if (requireOwnerAcl && !aclOk)
                     return new Dictionary<string, object> { { "ok", false }, { "code", "INSECURE_ACL" }, { "message", "Private artifact failed owner-only NTFS ACL verification: " + aclReason } };
 
+                long fileSize = ((long)info.FileSizeHigh << 32) | info.FileSizeLow;
+                string fileId = string.Format("{0:x8}:{1:x8}:{2:x8}", info.VolumeSerialNumber, info.FileIndexHigh, info.FileIndexLow);
                 var result = new Dictionary<string, object>
                 {
                     { "ok", true },
                     { "final_path", finalPath },
+                    { "file_id", fileId },
+                    { "file_size", fileSize },
                     { "nlink", (int)info.NumberOfLinks },
                     { "acl_private", aclOk },
                     { "acl_reason", aclReason }
@@ -709,21 +837,52 @@ namespace PlanAndRun
 
                 if (readBytes)
                 {
+                    if (maxBytes == 0)
+                    {
+                        result["data_base64"] = "";
+                        result["bytes_read"] = 0;
+                        result["eof"] = offset >= fileSize;
+                        return result;
+                    }
+                    if (offset > 0)
+                    {
+                        if (offset >= fileSize)
+                        {
+                            result["data_base64"] = "";
+                            result["bytes_read"] = 0;
+                            result["eof"] = true;
+                            return result;
+                        }
+                        long newPos;
+                        if (!SetFilePointerEx(hFile, offset, out newPos, 0))
+                        {
+                            int err = Marshal.GetLastWin32Error();
+                            return new Dictionary<string, object> { { "ok", false }, { "code", "EIO" }, { "win32_error", err }, { "message", new Win32Exception(err).Message } };
+                        }
+                    }
+
                     using (var ms = new MemoryStream())
                     {
                         byte[] buf = new byte[65536];
-                        while (true)
+                        int remaining = maxBytes > 0 ? maxBytes : int.MaxValue;
+                        bool hitEof = false;
+                        while (remaining > 0)
                         {
+                            uint toRead = (uint)Math.Min(buf.Length, remaining);
                             uint n;
-                            if (!ReadFile(hFile, buf, (uint)buf.Length, out n, IntPtr.Zero))
+                            if (!ReadFile(hFile, buf, toRead, out n, IntPtr.Zero))
                             {
                                 int err = Marshal.GetLastWin32Error();
                                 return new Dictionary<string, object> { { "ok", false }, { "code", "EIO" }, { "win32_error", err }, { "message", new Win32Exception(err).Message } };
                             }
-                            if (n == 0) break;
+                            if (n == 0) { hitEof = true; break; }
                             ms.Write(buf, 0, (int)n);
+                            if (maxBytes > 0) remaining -= (int)n;
                         }
-                        result["data_base64"] = Convert.ToBase64String(ms.ToArray());
+                        byte[] data = ms.ToArray();
+                        result["data_base64"] = Convert.ToBase64String(data);
+                        result["bytes_read"] = data.Length;
+                        result["eof"] = hitEof || (offset + data.Length >= fileSize);
                     }
                 }
                 return result;
@@ -1235,17 +1394,31 @@ namespace PlanAndRun
                     }
                     else if (op == "replace_file")
                     {
-                        if (!MoveFileExW(req["from"] as string, req["to"] as string, MOVEFILE_REPLACE_EXISTING))
+                        bool moved = false;
+                        int moveErr = 0;
+                        for (int attempt = 0; attempt < 20; attempt++)
                         {
-                            int err = Marshal.GetLastWin32Error();
-                            response = new Dictionary<string, object> { { "ok", false }, { "code", "WIN32_" + err }, { "message", new Win32Exception(err).Message } };
+                            if (MoveFileExW(req["from"] as string, req["to"] as string, MOVEFILE_REPLACE_EXISTING))
+                            {
+                                moved = true;
+                                break;
+                            }
+                            moveErr = Marshal.GetLastWin32Error();
+                            if (moveErr != 5 && moveErr != 32) break;
+                            Thread.Sleep(15);
+                        }
+                        if (!moved)
+                        {
+                            response = new Dictionary<string, object> { { "ok", false }, { "code", "WIN32_" + moveErr }, { "message", new Win32Exception(moveErr).Message } };
                         }
                         else response = new Dictionary<string, object> { { "ok", true } };
                     }
                     else if (op == "read_private_file")
                     {
                         bool requireAcl = !req.ContainsKey("require_acl") || Convert.ToBoolean(req["require_acl"]);
-                        response = ReadOrVerifyPrivateFile(req["path"] as string, true, requireAcl);
+                        long offset = req.ContainsKey("offset") ? Convert.ToInt64(req["offset"]) : 0;
+                        int maxBytes = req.ContainsKey("max_bytes") ? Convert.ToInt32(req["max_bytes"]) : -1;
+                        response = ReadOrVerifyPrivateFile(req["path"] as string, true, requireAcl, offset, maxBytes);
                     }
                     else if (op == "verify_private_file")
                     {
@@ -1272,7 +1445,11 @@ namespace PlanAndRun
                 }
                 catch (Exception ex)
                 {
-                    string code = ex.Message != null && ex.Message.StartsWith("EEXIST:") ? "EEXIST" : "HOST_ERROR";
+                    string code = ex.Message != null && ex.Message.StartsWith("EEXIST:")
+                        ? "EEXIST"
+                        : ex.Message != null && ex.Message.StartsWith("REPARSE_POINT:")
+                            ? "REPARSE_POINT"
+                            : "HOST_ERROR";
                     response = new Dictionary<string, object> { { "ok", false }, { "code", code }, { "message", ex.Message } };
                 }
                 response["protocol"] = PROTOCOL_VERSION;

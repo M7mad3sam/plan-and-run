@@ -34,5 +34,5 @@ jobs:
         run: npm run check
       - name: Run synthetic native Windows demo
         run: npm run demo
-      - name: Run Phase 1 native Windows and quota recovery test suite
-        run: node --test --test-concurrency=1 assets/runner/windows-process.test.mjs assets/runner/windows-fs.test.mjs assets/runner/quota-recovery.test.mjs assets/runner/protocol.test.mjs assets/runner/recovery.test.mjs assets/runner/range-preflight.test.mjs
+      - name: Run native Windows and portable test suites
+        run: node --test --test-concurrency=1 assets/runner/windows-process.test.mjs assets/runner/windows-fs.test.mjs assets/runner/windows-background.test.mjs scripts/background-generated.test.mjs assets/runner/quota-recovery.test.mjs assets/runner/protocol.test.mjs assets/runner/protocol-recovery.test.mjs assets/runner/recovery.test.mjs assets/runner/range-preflight.test.mjs assets/runner/acceptance-collection-shape.test.mjs

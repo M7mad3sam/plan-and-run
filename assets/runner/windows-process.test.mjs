@@ -21,7 +21,7 @@ import {
   preflightWindowsCapabilities,
   resetWindowsBridgeForTesting,
 } from './windows-bridge.mjs';
-import { canonicalPath, verifyPrivateFileSecurity } from './platform-fs.mjs';
+import { canonicalPath, ensurePrivateDirectory, verifyPrivateFileSecurity, writePrivateFileExclusive } from './platform-fs.mjs';
 import { snapshotRuntime } from './recovery.mjs';
 import { runAutomaticHostValidation } from './automatic-host-validation.mjs';
 import { captureHostValidation } from './host-validation.mjs';
@@ -66,10 +66,10 @@ test('runtime fingerprinting includes Windows C# helper assets and detects mutat
   assert.notEqual(after.hash, before.hash);
 });
 
-test('Windows Phase 1 command and strict-capability gating', () => {
-  assert.equal(isWindowsCommandUnsupported('launch', 'win32'), true);
-  assert.equal(isWindowsCommandUnsupported('logs', 'win32'), true);
-  assert.equal(isWindowsCommandUnsupported('stop', 'win32'), true);
+test('Windows Phase 2 command enablement and strict-capability gating', () => {
+  assert.equal(isWindowsCommandUnsupported('launch', 'win32'), false);
+  assert.equal(isWindowsCommandUnsupported('logs', 'win32'), false);
+  assert.equal(isWindowsCommandUnsupported('stop', 'win32'), false);
   assert.equal(isWindowsCommandUnsupported('start', 'win32'), false);
   assert.equal(isWindowsCommandUnsupported('resume', 'win32'), false);
   assert.equal(isWindowsCommandUnsupported('preflight', 'win32'), false);
@@ -324,20 +324,22 @@ test('Windows executable resolution handles PATHEXT, npm .cmd shims, dual finger
   assert.equal(canonicalPath(parsed.cwd), canonicalPath(dir));
 });
 
-test('Windows preflight detects Constrained Language Mode, Add-Type blocks, missing PowerShell, and unsupported Phase 1 capabilities', { skip: !isWin }, t => {
+test('Windows preflight detects Constrained Language Mode, Add-Type blocks, missing PowerShell, and unsupported strict capabilities', { skip: !isWin }, t => {
   const dir = tempDir(t);
 
-  // 1. Live preflight passes for foreground legacy mode.
+  // 1. Live preflight passes for foreground and background legacy mode.
   const ok = preflightPlatformCapabilities({ root: dir, command: 'start', capabilities: [] });
   assert.equal(ok.ok, true);
   assert.equal(ok.checks.job_objects, true);
   assert.equal(ok.checks.job_list_attribute, true);
   assert.equal(ok.checks.filesystem_acl, true);
 
-  // 2. Rejects unsupported Phase 1 background command & strict acceptance capabilities explicitly.
+  const okLaunch = preflightPlatformCapabilities({ root: dir, command: 'launch', capabilities: [] });
+  assert.equal(okLaunch.ok, true);
+
+  // 2. Rejects unsupported strict acceptance capabilities explicitly on launch as well.
   const rejected = preflightPlatformCapabilities({ root: dir, command: 'launch', capabilities: ['npm-checks', 'production-build'] });
   assert.equal(rejected.ok, false);
-  assert.ok(rejected.errors.some(e => /launch.*not yet enabled/i.test(e.message)));
   assert.ok(rejected.errors.some(e => /npm-checks.*production-build/i.test(e.message)));
 
   // 3. Simulated ConstrainedLanguage / AppLocker / missing PowerShell fails closed without bypass.
@@ -466,4 +468,193 @@ test('explicit Windows host-check contains npm children and cleans surviving gra
     const strayTimeoutPid = Number(fs.readFileSync(strayTimeoutPidFile, 'utf8').trim());
     assert.equal(isProcessAlive(strayTimeoutPid), false, 'timed-out host-check grandchild must be terminated inside Job Object');
   }
+});
+
+test('Windows stale-lock recovery refuses replacement while Job Object host completes grandchild cleanup after worker exit and supervisor crash', { skip: !isWin }, async t => {
+  const dir = tempDir(t, 'plan-win-adv-lock-');
+  const gcScript = path.join(dir, 'gc.mjs');
+  const gcPidFile = path.join(dir, 'gc.pid');
+  const metaFile = path.join(dir, 'meta.json');
+  const workerScript = path.join(dir, 'worker-exits-early.mjs');
+  const supScript = path.join(dir, 'supervisor-crashes.mjs');
+
+  const releaseWorkerFile = path.join(dir, 'release-worker.flag');
+  fs.writeFileSync(gcScript, `
+    import fs from 'node:fs';
+    fs.writeFileSync(${JSON.stringify(gcPidFile)}, String(process.pid));
+    setInterval(() => {}, 1000);
+  `);
+  // Worker spawns a long-lived grandchild, waits for releaseWorkerFile, then exits while grandchild is still alive.
+  fs.writeFileSync(workerScript, `
+    import fs from 'node:fs';
+    import { spawn } from 'node:child_process';
+    spawn(process.execPath, [${JSON.stringify(gcScript)}], { stdio: 'inherit', windowsHide: true });
+    const deadline = Date.now() + 20000;
+    while ((!fs.existsSync(${JSON.stringify(gcPidFile)}) || !fs.existsSync(${JSON.stringify(releaseWorkerFile)})) && Date.now() < deadline) {
+      Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 20);
+    }
+    process.exit(0);
+  `);
+
+  // Case 1: Missing worker_host_pid on a lock that recorded a worker_pid must fail closed.
+  const staleIdentity = '0'.repeat(64);
+  assert.equal(
+    isLockOwnerOrWorkerActive({
+      pid: 99999999,
+      process_identity: staleIdentity,
+      worker_pid: 99999998,
+      worker_process_identity: staleIdentity,
+    }),
+    true,
+    'absent worker_pid without worker_host_pid must fail closed because descendant cleanup is unverified',
+  );
+
+  // Case 2: Adversarial sequence —
+  //   1) Supervisor launches worker inside Job Object and persists runner + worker + host birth identities.
+  //   2) Worker creates grandchild, then worker leader exits (worker_pid becomes absent).
+  //   3) While Job Object host is still alive (and even after supervisor crashes),
+  //      replacement runner MUST refuse lock acquisition until host completes cleanup and exits.
+  //   4) Once host terminates grandchild and exits, grandchild is dead and replacement acquires the lock cleanly.
+  const platformModuleUrl = new URL('./platform-process.mjs', import.meta.url).href;
+  fs.writeFileSync(supScript, `
+    import fs from 'node:fs';
+    import { spawnManagedProcess, queryProcessIdentity } from ${JSON.stringify(platformModuleUrl)};
+    const m = spawnManagedProcess(process.execPath, [${JSON.stringify(workerScript)}], { cwd: ${JSON.stringify(dir)} });
+    const c = await m.contained;
+    fs.writeFileSync(${JSON.stringify(metaFile)}, JSON.stringify({
+      pid: process.pid,
+      process_identity: queryProcessIdentity(process.pid),
+      worker_pid: c.pid,
+      worker_process_identity: c.processIdentity,
+      worker_host_pid: c.hostPid,
+      worker_host_process_identity: c.hostProcessIdentity,
+    }));
+    m.resume();
+    // Stay alive until test crashes supervisor with SIGKILL.
+    setInterval(() => {}, 1000);
+  `);
+
+  const sup = spawn(process.execPath, [supScript], { cwd: dir, stdio: 'ignore', windowsHide: true });
+  const supExited = new Promise(resolve => sup.once('exit', resolve));
+  t.after(async () => {
+    try { sup.kill('SIGKILL'); } catch {}
+    await Promise.race([supExited, new Promise(r => setTimeout(r, 3000))]);
+  });
+
+  // Wait for supervisor metadata + grandchild start + worker leader exit.
+  const startDeadline = Date.now() + 25000;
+  while ((!fs.existsSync(metaFile) || !fs.existsSync(gcPidFile)) && Date.now() < startDeadline) {
+    await new Promise(r => setTimeout(r, 50));
+  }
+  assert.equal(fs.existsSync(metaFile), true, 'supervisor must persist worker + host birth identities');
+  assert.equal(fs.existsSync(gcPidFile), true, 'grandchild must start inside Job Object');
+  const meta = JSON.parse(fs.readFileSync(metaFile, 'utf8'));
+  const gcPid = Number(fs.readFileSync(gcPidFile, 'utf8').trim());
+  assert.match(meta.worker_host_process_identity || '', /^[a-f0-9]{64}$/);
+
+  assert.equal(inspectSavedProcessOwnership(meta.worker_host_pid, meta.worker_host_process_identity), 'live-owned', 'Job Object host must be live-owned');
+  assert.equal(isProcessAlive(gcPid), true, 'grandchild must be alive inside Job Object');
+
+  // Build a minimal real repo + runner.lock simulating the exact crash window where BOTH
+  // supervisor PID and worker leader PID are absent while the Job Object host is still alive
+  // completing descendant cleanup.
+  const repoRoot = path.join(dir, 'repo');
+  const slug = 'adv-lock-plan';
+  const planDir = path.join(repoRoot, 'docs', 'implementation-plans', slug);
+  fs.mkdirSync(planDir, { recursive: true });
+  fs.writeFileSync(path.join(planDir, 'request.md'), '# Adversarial lock test\n');
+  fs.writeFileSync(path.join(planDir, 'shared-contract.md'), '# Contract\n');
+  fs.writeFileSync(path.join(planDir, 'worker-contract.md'), '# Worker\n');
+  fs.writeFileSync(path.join(planDir, '01-plan.md'), '# Package 01\n');
+  const manifestRel = `docs/implementation-plans/${slug}/runner-manifest.json`;
+  fs.writeFileSync(path.join(repoRoot, manifestRel), JSON.stringify({
+    schema_version: 1,
+    plan_id: slug,
+    source: `docs/implementation-plans/${slug}/request.md`,
+    contract: `docs/implementation-plans/${slug}/shared-contract.md`,
+    worker_contract: `docs/implementation-plans/${slug}/worker-contract.md`,
+    ready: true,
+    recovery: { schema_version: 1, packages: { '01': { local_repair: false, recipes: [] } } },
+    acceptance: { schema_version: 1, mode: 'legacy', packages: {} },
+    steps: [{
+      id: '01', title: 'Package 01',
+      plan: `docs/implementation-plans/${slug}/01-plan.md`,
+      validation: `docs/implementation-plans/${slug}/01-validation.json`,
+      handoff: `docs/implementation-plans/${slug}/01-handoff.md`,
+      dependencies: [], manual: false,
+    }],
+  }, null, 2));
+  fs.writeFileSync(path.join(repoRoot, '.gitignore'), '/.codex-plan-runner/\n');
+  const gitEnv = { ...process.env, GIT_CONFIG_NOSYSTEM: '1', GIT_CONFIG_GLOBAL: 'NUL' };
+  execFileSync('git', ['-C', repoRoot, 'init', '--quiet', '-b', 'main'], { env: gitEnv, windowsHide: true });
+  execFileSync('git', ['-C', repoRoot, 'add', '.'], { env: gitEnv, windowsHide: true });
+  execFileSync('git', ['-C', repoRoot, '-c', 'user.name=Test', '-c', 'user.email=test@example.invalid', '-c', 'core.hooksPath=NUL', '-c', 'commit.gpgSign=false', 'commit', '--quiet', '-m', 'init'], { env: gitEnv, windowsHide: true });
+
+  const stateDir = path.join(repoRoot, '.codex-plan-runner', slug);
+  ensurePrivateDirectory(path.join(repoRoot, '.codex-plan-runner'));
+  ensurePrivateDirectory(stateDir);
+  const lockFile = path.join(stateDir, 'runner.lock');
+
+  const inProgressCleanupLock = {
+    pid: 99999999,
+    process_identity: staleIdentity,
+    worker_pid: 99999998,
+    worker_process_identity: staleIdentity,
+    worker_host_pid: meta.worker_host_pid,
+    worker_host_process_identity: meta.worker_host_process_identity,
+    hostname: os.hostname(),
+    token: '11111111-1111-4111-8111-111111111111',
+    runtime_directory: ownDir,
+  };
+  assert.equal(isLockOwnerOrWorkerActive(inProgressCleanupLock), true, 'active Job Object host must block replacement even when supervisor and worker leader are absent');
+
+  const codexHome = path.join(dir, 'codex-home');
+  fs.mkdirSync(codexHome, { recursive: true });
+  const fakeCodex = path.join(dir, 'never-called-codex.mjs');
+  const calledMarker = path.join(dir, 'worker-called.txt');
+  fs.writeFileSync(fakeCodex, [
+    'import fs from "node:fs";',
+    'if (process.argv.includes("login") && process.argv.includes("status")) { console.log("Logged in using ChatGPT"); process.exit(0); }',
+    `fs.writeFileSync(${JSON.stringify(calledMarker)}, "called");`,
+    'process.exit(1);',
+  ].join('\n') + '\n');
+  writePrivateFileExclusive(lockFile, JSON.stringify(inProgressCleanupLock));
+
+  const runnerEnv = { ...process.env, CODEX_HOME: codexHome, CODEX_PLAN_WORKER: '0', CODEX_RECOVERY_SUPERVISOR: '0' };
+  const blockedRun = spawnSync(
+    process.execPath,
+    [path.join(ownDir, 'run.mjs'), 'start', '--repo', repoRoot, '--manifest', manifestRel, '--step', '01', '--codex-bin', fakeCodex],
+    { cwd: repoRoot, env: runnerEnv, encoding: 'utf8', timeout: 30000, windowsHide: true },
+  );
+  assert.notEqual(blockedRun.status, 0, 'replacement runner must refuse lock while Job Object host is still active');
+  assert.match(blockedRun.stdout + '\n' + blockedRun.stderr, /Another runner or its worker is still active/i);
+  assert.equal(fs.existsSync(calledMarker), false, 'replacement runner must never invoke a worker while previous host cleanup is active');
+
+  // Now let the worker leader exit while its grandchild is running AND crash the supervisor concurrently;
+  // the Job Object host must terminate the grandchild and exit cleanly.
+  fs.writeFileSync(releaseWorkerFile, 'go');
+  sup.kill('SIGKILL');
+  await supExited;
+  const cleanupDeadline = Date.now() + 15000;
+  while (
+    (inspectSavedProcessOwnership(meta.worker_host_pid, meta.worker_host_process_identity) !== 'absent'
+      || inspectSavedProcessOwnership(meta.worker_pid, meta.worker_process_identity) !== 'absent'
+      || isProcessAlive(gcPid))
+    && Date.now() < cleanupDeadline
+  ) {
+    await new Promise(r => setTimeout(r, 50));
+  }
+  assert.equal(inspectSavedProcessOwnership(meta.pid, meta.process_identity), 'absent', 'crashed supervisor must be absent');
+  assert.equal(inspectSavedProcessOwnership(meta.worker_pid, meta.worker_process_identity), 'absent', 'worker leader must be absent');
+  assert.equal(inspectSavedProcessOwnership(meta.worker_host_pid, meta.worker_host_process_identity), 'absent', 'Job Object host must exit after cleanup');
+  assert.equal(isProcessAlive(gcPid), false, 'grandchild must be terminated before Job Object host exits');
+  assert.equal(isLockOwnerOrWorkerActive(meta), false, 'lock must become recoverable once supervisor, worker, and Job Object host are all absent');
+
+  // Once the Job Object host has finished cleanup and exited, the replacement runner safely acquires the lock and starts.
+  const resumedRun = spawnSync(
+    process.execPath,
+    [path.join(ownDir, 'run.mjs'), 'start', '--repo', repoRoot, '--manifest', manifestRel, '--step', '01', '--codex-bin', fakeCodex, '--no-recovery'],
+    { cwd: repoRoot, env: runnerEnv, encoding: 'utf8', timeout: 30000, windowsHide: true },
+  );
+  assert.equal(fs.existsSync(calledMarker), true, `replacement runner should acquire stale lock after host exits:\n${resumedRun.stdout}\n${resumedRun.stderr}`);
 });

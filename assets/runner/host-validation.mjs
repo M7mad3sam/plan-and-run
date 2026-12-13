@@ -16,7 +16,7 @@ const jsonDigest = value => digest(JSON.stringify(value));
 
 function git(root, ...args) {
   return execFileSync('git', ['-C', root, ...args], {
-    encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'], maxBuffer: 32 * 1024 * 1024
+    encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'], maxBuffer: 32 * 1024 * 1024, windowsHide: true
   });
 }
 
@@ -52,7 +52,7 @@ export function statePath(root, candidate, { existing = false } = {}) {
   if (!resolved.startsWith(stateRoot + path.sep)) throw new Error('Host validation artifacts must be inside repository .codex-plan-runner.');
   for (let current = stateRoot; ; ) {
     if (fs.existsSync(current)) {
-      const real = fs.realpathSync(current);
+      const real = canonicalPath(current);
       if (!within(stateRoot, real)) throw new Error('Host validation artifact symlink escapes private runner state.');
     } else if (fs.lstatSync(current, { throwIfNoEntry: false })) {
       throw new Error('Host validation artifact contains a broken symlink.');
@@ -97,7 +97,7 @@ export function snapshotSource(root, mutablePaths = []) {
     if (!file.startsWith(root + path.sep)) throw new Error('Source inventory path escapes repository.');
     const stat = fs.lstatSync(file, { throwIfNoEntry: false });
     if (!stat) return { path: relative, kind: 'deleted', sha256: null };
-    if (!within(root, fs.realpathSync(file))) throw new Error(`Source symlink escapes repository: ${relative}`);
+    if (!within(root, canonicalPath(file))) throw new Error(`Source symlink escapes repository: ${relative}`);
     if (stat.isSymbolicLink()) {
       if (!fs.statSync(file).isFile()) throw new Error(`Unsupported source symlink: ${relative}`);
       return { path: relative, kind: 'symlink', target: fs.readlinkSync(file), sha256: fileHash(file) };
@@ -118,7 +118,7 @@ function npmCli() {
   );
   for (const candidate of candidates) {
     try {
-      const file = fs.realpathSync(candidate);
+      const file = canonicalPath(candidate);
       if (!fs.statSync(file).isFile()) continue;
       const fd = fs.openSync(file, 'r');
       const buffer = Buffer.alloc(256);
@@ -276,7 +276,7 @@ export function snapshotDependencies(root) {
     const stat = fs.lstatSync(file, { throwIfNoEntry: false });
     if (!stat) return;
     const entry = { path: relative, mode: stat.mode, inode: stat.ino };
-    const real = fs.realpathSync(file);
+    const real = canonicalPath(file);
     const target = stat.isSymbolicLink() ? fs.statSync(real) : stat;
     if (!target.isDirectory()) Object.assign(entry, { size: stat.size, mtime_ms: stat.mtimeMs, ctime_ms: stat.ctimeMs });
     if (stat.isSymbolicLink()) { entry.target = fs.readlinkSync(file); entry.target_metadata = [real, target.mode, target.ino, ...(target.isDirectory() ? [] : [target.size, target.mtimeMs, target.ctimeMs])]; }

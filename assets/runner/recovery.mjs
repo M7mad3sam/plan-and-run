@@ -3,11 +3,12 @@ import { acceptanceForPackage, acceptancePath, checkedAcceptanceFile } from './a
 import { strictEntryArtifacts } from './runtime-artifacts.mjs';
 import { redact } from './failure-report.mjs';
 import { validateSubdivisionRecovery } from './subdivision-state.mjs';
+import { canonicalPath } from './platform-fs.mjs';
 import path from 'node:path';
 import { createHash } from 'node:crypto';
 import { fileURLToPath } from 'node:url';
 
-const runtimeDirectory = path.dirname(fileURLToPath(import.meta.url));
+const runtimeDirectory = process.platform === 'win32' ? canonicalPath(path.dirname(fileURLToPath(import.meta.url))) : path.dirname(fileURLToPath(import.meta.url));
 const HASH = /^[a-f0-9]{64}$/;
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 const object = value => value !== null && typeof value === 'object' && !Array.isArray(value);
@@ -205,10 +206,14 @@ export function snapshotRuntime(directory = runtimeDirectory) {
 }
 
 function artifact(root, candidate) {
-  const file = path.resolve(root, candidate);
-  require(file.startsWith(root + path.sep), 'protected artifact escapes repository');
+  const canonicalRoot = canonicalPath(root);
+  const resolved = path.resolve(root, candidate);
+  const file = resolved.startsWith(root + path.sep)
+    ? path.join(canonicalRoot, path.relative(root, resolved))
+    : path.resolve(canonicalRoot, candidate);
+  require(file.startsWith(canonicalRoot + path.sep), 'protected artifact escapes repository');
   if (!fs.existsSync(file)) return [file, null];
-  require(fs.realpathSync(file).startsWith(root + path.sep) && fs.statSync(file).isFile(), 'protected artifact is not a repository file');
+  require(canonicalPath(file).startsWith(canonicalRoot + path.sep) && fs.statSync(file).isFile(), 'protected artifact is not a repository file');
   return [file, hash(fs.readFileSync(file))];
 }
 
@@ -306,13 +311,13 @@ export function protocolCorrectionPrompt(recovery, actor) {
 }
 
 export function verifyProtocolRejections(root, recovery) {
-  const resolvedRoot = fs.realpathSync(root);
+  const resolvedRoot = canonicalPath(root);
   for (const item of recovery.history || []) {
     if (item.action !== 'protocol-rejected') continue;
     require(relativePath(item.file) && HASH.test(item.sha256), 'invalid rejected-output reference');
     const file = path.resolve(resolvedRoot, item.file);
     require(file.startsWith(resolvedRoot + path.sep) && fs.existsSync(file) && fs.lstatSync(file).isFile()
-      && fs.realpathSync(file) === file && hash(fs.readFileSync(file)) === item.sha256, 'rejected protocol output changed or is missing');
+      && canonicalPath(file) === file && hash(fs.readFileSync(file)) === item.sha256, 'rejected protocol output changed or is missing');
   }
   return true;
 }

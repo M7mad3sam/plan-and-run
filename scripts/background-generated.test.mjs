@@ -44,7 +44,7 @@ let input='';process.stdin.setEncoding('utf8');process.stdin.on('data',s=>input+
 
 function command(f, args, options = {}) {
   const result = spawnSync(process.execPath, [f.wrapper, ...args, '--codex-bin', f.fake, '--progress-seconds', '0'], {
-    cwd: f.container, env: f.env, encoding: 'utf8', timeout: 25000, ...options,
+    cwd: f.container, env: f.env, encoding: 'utf8', timeout: process.platform === 'win32' ? 45000 : 25000, ...options,
   });
   if (result.error) throw result.error;
   return result;
@@ -120,7 +120,7 @@ test('moved generated bundle detaches closed stdio and preserves ordinary fiftee
 });
 
 test('moved generated bundle stops its owned background worker and resumes saved partial work', async t=>{
-  const f=fixture(t,15000);
+  const f=fixture(t,process.platform==='win32'?25000:15000);
   const launch=JSON.parse(ok(command(f,['launch','--step','15','--json'])).stdout);
   await until(()=>calls(f).length===1,'first synthetic worker');
   const before=await until(()=>{const entry=read(f.state).steps['15'];return entry?.thread_id&&entry;},'saved worker thread');

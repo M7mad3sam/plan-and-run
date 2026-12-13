@@ -1,6 +1,6 @@
 # Sequential Codex execution contract
 
-The runner executes one package at a time, resumes interrupted conversations and advances only after validating completion records. Requirements: macOS/Linux (including [Windows through WSL2](windows.md)), Node.js 22.13+, Git with an existing HEAD, and authenticated Codex CLI. Existing model/provider configuration is used unless overridden; worker calls consume its quota or API budget.
+The runner executes one package at a time, resumes interrupted conversations and advances only after validating completion records. Requirements: macOS, Linux, or native Windows (or [Windows through WSL2](windows.md) for strict Linux acceptance adapters), Node.js 22.13+, Git with an existing HEAD, and authenticated Codex CLI. Existing model/provider configuration is used unless overridden; worker calls consume its quota or API budget.
 
 ## Commands
 
@@ -35,7 +35,7 @@ Local authentication checks support configured credential presence and the selec
 
 `stop` sends a fresh ownership challenge to the recorded live runner and requests cooperative cancellation. The runner cancels its separately owned worker/acceptance groups, reconciles owned fixtures, saves interruption and releases the plan lock. Success requires observed exit and cleanup. A stale/reused PID or unresponsive/unverifiable owner is refused rather than signalled speculatively; inspect its durable ownership diagnostics before retry. Stopping never clears accepted receipts, partial files, cooldowns or budgets.
 
-On macOS the background runner journals an owned `/usr/bin/caffeinate -i -w` helper tied to the runner lifetime, confirms startup liveness, and verifies cleanup on completion/failure/stop. Unexpected assertion loss aborts work and prevents a successful result; uncertain ownership, journal storage or cleanup remains unresolved. Other platforms receive no macOS assertion. This inhibits idle system sleep only; there is no automatic restart after reboot and no promise of survival across poweroff or closed-lid sleep. Authentication/services must remain available, and finite retry budgets still stop with unresolved diagnostics.
+On macOS the background runner journals an owned `/usr/bin/caffeinate -i -w` helper tied to the runner lifetime, confirms startup liveness, and verifies cleanup on completion/failure/stop. Unexpected assertion loss aborts work and prevents a successful result; uncertain ownership, journal storage or cleanup remains unresolved. Linux and native Windows record a disabled-mode wake journal and receive no macOS assertion. On native Windows, worker trees are contained inside Win32 Job Objects (`JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`), private state uses creation-time owner-only NTFS ACLs, and `runner.lock` persists process birth identities for the runner, worker leader, and Job Object host so stale-lock recovery refuses replacement until Job Object descendant cleanup is conclusively complete. This inhibits idle system sleep only on macOS; there is no automatic restart after reboot and no promise of survival across poweroff or closed-lid sleep. Authentication/services must remain available, and finite retry budgets still stop with unresolved diagnostics.
 
 ## Recovery and durable budgets
 
@@ -148,7 +148,7 @@ Advancement requires exit 0, successful `turn.completed`, matching package/attem
 
 State/logs live at `.codex-plan-runner/<plan-id>/`, ignored by Git and private to the OS user. Raw logs can contain sensitive source/tool output; do not publish them. Derived failure reports record commands, checks, changed files and unknown tool outcomes with best-effort secret redaction.
 
-Atomic writes and the shared foreground/background plan lock protect progress. Live runners or recorded orphan workers prevent replacements. Stale locks recover only when both are absent. Never remove a live lock. A hard crash in lock maintenance may leave an empty `lock-guard`; inspect processes before removing it. Unrelated editing agents are not coordinated by this lock.
+Atomic writes and the shared foreground/background plan lock protect progress. Live runners, recorded orphan workers, or (on Windows) an active Job Object host completing descendant cleanup prevent replacements. Stale locks recover only when all recorded owners are absent (or confirmed reused via birth identity on Windows). Never remove a live lock. A hard crash in lock maintenance may leave an empty `lock-guard`; inspect processes before removing it. Unrelated editing agents are not coordinated by this lock.
 
 Foreground/background admission and runtime upgrades inspect durable controller/session/wake ownership around the plan lock. Runtime proposals bind unfinished strict acceptance evidence, review packets, timeout snapshots, retained journals and owned-tree membership as well as completed evidence. Unknown ownership or unverified resource closure blocks replacement; read-only upgrade checks never signal, delete or adopt resources. Historical verified source is not required to equal legitimate successor source. Repeated apply revalidates current history without freezing later package progress to the old proposal.
 

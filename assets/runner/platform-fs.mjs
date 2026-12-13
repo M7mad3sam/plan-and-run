@@ -78,16 +78,36 @@ export function writePrivateFileExclusive(file, data) {
     const buf = Buffer.isBuffer(data) ? data : Buffer.from(String(data), 'utf8');
     const res = callWindowsUtilitySync({ op: 'write_private_file_exclusive', path: file, data_base64: buf.toString('base64') });
     if (!res.ok) throw windowsError(res, `Failed to create private file: ${file}`);
-    return;
+    return res;
   }
   fs.writeFileSync(file, data, { flag: 'wx', mode: 0o600 });
+  return { ok: true };
 }
 
 export function openPrivateFileForWrite(file) {
   if (process.platform === 'win32') {
-    // Apply owner-only NTFS DACL atomically at creation time, then open the created file.
-    writePrivateFileExclusive(file, Buffer.alloc(0));
-    return fs.openSync(file, 'r+');
+    // Apply owner-only NTFS DACL atomically at creation time, then reopen and
+    // verify the opened handle's inode/file identity and NTFS ACL match the
+    // exact file we created.
+    const created = writePrivateFileExclusive(file, Buffer.alloc(0));
+    const fd = fs.openSync(file, 'r+');
+    try {
+      const stat = fs.fstatSync(fd, { bigint: true });
+      if (!stat.isFile() || stat.nlink !== 1n) {
+        throw Object.assign(new Error(`Reopened private file handle failed regular-file verification: ${file}`), { code: 'UNSAFE_HANDLE' });
+      }
+      if (!created.file_index || stat.ino !== BigInt(created.file_index)) {
+        throw Object.assign(new Error(`Private file identity changed between creation and reopen: ${file}`), { code: 'FILE_CHANGED' });
+      }
+      const verified = callWindowsUtilitySync({ op: 'verify_private_file', path: file });
+      if (!verified.ok || verified.acl_private !== true || (created.file_id && verified.file_id !== created.file_id)) {
+        throw Object.assign(new Error(`Reopened private file failed security verification: ${file}`), { code: verified.code || 'INSECURE_ACL' });
+      }
+      return fd;
+    } catch (error) {
+      try { fs.closeSync(fd); } catch { /* ignore */ }
+      throw error;
+    }
   }
   return fs.openSync(file, 'wx', 0o600);
 }
@@ -115,14 +135,36 @@ export function isPrivateFileMode(stat, file = null) {
 
 export function readPrivateRegularBytes(file, { errorMessage = 'Private artifacts must be regular files, not links.', requireAcl = true } = {}) {
   if (process.platform === 'win32') {
-    const res = callWindowsUtilitySync({ op: 'read_private_file', path: file, require_acl: requireAcl });
-    if (!res.ok) {
-      if (['REPARSE_POINT', 'NOT_REGULAR_FILE', 'HARD_LINK', 'INSECURE_ACL'].includes(res.code)) {
-        throw Object.assign(new Error(`${errorMessage} (${res.message || res.code})`), { code: res.code });
+    const CHUNK_BYTES = 2 * 1024 * 1024;
+    const chunks = [];
+    let offset = 0;
+    let expectedFileId = null;
+    while (true) {
+      const res = callWindowsUtilitySync({
+        op: 'read_private_file',
+        path: file,
+        require_acl: requireAcl,
+        offset,
+        max_bytes: CHUNK_BYTES,
+      });
+      if (!res.ok) {
+        if (['REPARSE_POINT', 'NOT_REGULAR_FILE', 'HARD_LINK', 'INSECURE_ACL'].includes(res.code)) {
+          throw Object.assign(new Error(`${errorMessage} (${res.message || res.code})`), { code: res.code });
+        }
+        throw windowsError(res, `Failed to read private regular file: ${file}`);
       }
-      throw windowsError(res, `Failed to read private regular file: ${file}`);
+      if (expectedFileId === null) {
+        if (!res.file_id) throw Object.assign(new Error(`${errorMessage} (missing file identity)`), { code: 'STAT_FAILED' });
+        expectedFileId = res.file_id;
+      } else if (!res.file_id || res.file_id !== expectedFileId) {
+        throw Object.assign(new Error(`${errorMessage} (file identity changed during read)`), { code: 'FILE_CHANGED' });
+      }
+      const chunk = Buffer.from(res.data_base64 || '', 'base64');
+      if (chunk.length > 0) chunks.push(chunk);
+      offset += chunk.length;
+      if (res.eof || chunk.length === 0) break;
     }
-    return Buffer.from(res.data_base64 || '', 'base64');
+    return chunks.length === 1 ? chunks[0] : Buffer.concat(chunks);
   }
   const fd = fs.openSync(file, fs.constants.O_RDONLY | (fs.constants.O_NOFOLLOW || 0));
   try {
