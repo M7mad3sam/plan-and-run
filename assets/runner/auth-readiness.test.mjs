@@ -25,6 +25,24 @@ test('fixed local login probe recognizes success without returning raw output or
 test('zero exit with unknown login output does not establish readiness',t=>{
   const f=fixture(t,{output:'all good'}),r=probeLocalAuthentication(f);assert.equal(r.ready,false);assert.match(r.message,/did not confirm/);
 });
+test('Codex 0.177 configured API status establishes only local presence and redacts output',t=>{
+  const f=fixture(t,{output:'API key configured - synthetic-private-marker\nAuthentication is checked when you send a request.'});
+  const r=probeLocalAuthentication(f);
+  assert.equal(r.ready,true);assert.equal(r.remote_verified,false);assert.equal(r.method,'stored-api');
+  assert.ok(!JSON.stringify(r).includes('synthetic-private-marker'));
+  assert.deepEqual(JSON.parse(fs.readFileSync(f.capture)),['login','status']);
+});
+test('configured API status still obeys forced method and successful exit',t=>{
+  for(const options of [{config:'forced_login_method="chatgpt"'},{exit:1}]){
+    const f=fixture(t,{output:'API key configured - synthetic-private-marker',...options});
+    const r=probeLocalAuthentication(f);assert.equal(r.ready,false);assert.ok(!JSON.stringify(r).includes('synthetic-private-marker'));
+  }
+});
+test('missing or negated configured API status remains unrecognized',t=>{
+  for(const output of ['API key configured - ', 'No API key configured - missing', 'API key not configured']){
+    const f=fixture(t,{output});assert.equal(probeLocalAuthentication(f).ready,false);
+  }
+});
 test('nonzero login and potentially secret error text remain static and redacted',t=>{
   const f=fixture(t,{output:'api_key=sk-this-is-a-fake-sensitive-provider-value',exit:1}),r=probeLocalAuthentication(f);
   assert.equal(r.ready,false);assert.ok(!JSON.stringify(r).includes('sk-this'));
